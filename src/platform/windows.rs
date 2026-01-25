@@ -513,7 +513,7 @@ mod windows_impl {
         fn scan_scheduled_tasks(&self, scope: ItemScope) -> Vec<StartupItem> {
             let mut items = Vec::new();
 
-            // Use planif crate to enumerate tasks with logon/boot triggers
+            // Use windows-rs COM API to enumerate tasks
             match self.enumerate_startup_tasks() {
                 Ok(tasks) => {
                     for task in tasks {
@@ -533,130 +533,239 @@ mod windows_impl {
             items
         }
 
-        /// Enumerate scheduled tasks with startup triggers
+        /// Enumerate scheduled tasks with startup triggers using windows-rs COM API
         fn enumerate_startup_tasks(&self) -> Result<Vec<StartupItem>> {
-            use planif::schedule::TaskScheduler;
-            use planif::enums::TriggerType;
+            use windows::core::BSTR;
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+            };
+            use windows::Win32::System::TaskScheduler::{
+                ITaskService, TaskScheduler,
+                TASK_STATE_DISABLED, TASK_STATE_READY, TASK_STATE_RUNNING,
+                TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_TRIGGER_SESSION_STATE_CHANGE,
+            };
 
             let mut items = Vec::new();
 
-            let ts = TaskScheduler::new()
-                .map_err(|e| StartctlError::Other(format!("Failed to connect to Task Scheduler: {}", e)))?;
+            unsafe {
+                // Initialize COM
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-            // Get root folder
-            let folder = ts.get_task_folder("\\")
-                .map_err(|e| StartctlError::Other(format!("Failed to get task folder: {}", e)))?;
+                // Create TaskScheduler instance
+                let task_service: ITaskService = match CoCreateInstance(
+                    &TaskScheduler,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                ) {
+                    Ok(ts) => ts,
+                    Err(e) => {
+                        CoUninitialize();
+                        return Err(StartctlError::Other(format!(
+                            "Failed to create TaskScheduler: {}",
+                            e
+                        )));
+                    }
+                };
 
-            // Recursively scan folders
-            self.scan_task_folder(&folder, "\\", &mut items)?;
+                // Connect to local task scheduler
+                if let Err(e) = task_service.Connect(
+                    windows::core::VARIANT::default(),
+                    windows::core::VARIANT::default(),
+                    windows::core::VARIANT::default(),
+                    windows::core::VARIANT::default(),
+                ) {
+                    CoUninitialize();
+                    return Err(StartctlError::Other(format!(
+                        "Failed to connect to Task Scheduler: {}",
+                        e
+                    )));
+                }
+
+                // Get root folder
+                let root_path = BSTR::from("\\");
+                let root_folder = match task_service.GetFolder(&root_path) {
+                    Ok(folder) => folder,
+                    Err(e) => {
+                        CoUninitialize();
+                        return Err(StartctlError::Other(format!(
+                            "Failed to get root folder: {}",
+                            e
+                        )));
+                    }
+                };
+
+                // Recursively scan folders
+                self.scan_task_folder_com(&root_folder, "\\", &mut items);
+
+                CoUninitialize();
+            }
 
             Ok(items)
         }
 
-        /// Recursively scan a task folder
-        fn scan_task_folder(
+        /// Recursively scan a task folder using COM interfaces
+        fn scan_task_folder_com(
             &self,
-            folder: &planif::schedule::TaskFolder,
+            folder: &windows::Win32::System::TaskScheduler::ITaskFolder,
             path: &str,
             items: &mut Vec<StartupItem>,
-        ) -> Result<()> {
-            use planif::enums::TaskState;
+        ) {
+            use windows::core::BSTR;
+            use windows::Win32::System::TaskScheduler::{
+                TASK_STATE_DISABLED, TASK_STATE_READY, TASK_STATE_RUNNING,
+                TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_TRIGGER_SESSION_STATE_CHANGE,
+                TASK_ACTION_EXEC,
+            };
 
-            // Get tasks in this folder
-            if let Ok(tasks) = folder.get_tasks() {
-                for task in tasks {
-                    // Check if task has logon or boot triggers
-                    let has_startup_trigger = task.definition()
-                        .and_then(|def| def.triggers().ok())
-                        .map(|triggers| {
-                            triggers.iter().any(|t| {
-                                matches!(
-                                    t.trigger_type(),
-                                    Ok(planif::enums::TriggerType::Logon) |
-                                    Ok(planif::enums::TriggerType::Boot) |
-                                    Ok(planif::enums::TriggerType::SessionStateChange)
-                                )
-                            })
-                        })
-                        .unwrap_or(false);
+            unsafe {
+                // Get tasks in this folder (0 = exclude hidden, 1 = include hidden)
+                if let Ok(tasks) = folder.GetTasks(0) {
+                    let count = tasks.Count().unwrap_or(0);
+                    for i in 1..=count {
+                        if let Ok(task) = tasks.get_Item(windows::core::VARIANT::from(i)) {
+                            // Get task name
+                            let name = task.Name()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|_| "Unknown".to_string());
 
-                    if !has_startup_trigger {
-                        continue;
+                            let full_path = if path == "\\" {
+                                format!("\\{}", name)
+                            } else {
+                                format!("{}\\{}", path, name)
+                            };
+
+                            // Get task definition to check triggers
+                            let definition = match task.Definition() {
+                                Ok(def) => def,
+                                Err(_) => continue,
+                            };
+
+                            // Check if task has startup triggers (boot, logon, session state)
+                            let has_startup_trigger = if let Ok(triggers) = definition.Triggers() {
+                                let trigger_count = triggers.Count().unwrap_or(0);
+                                let mut found = false;
+                                for j in 1..=trigger_count {
+                                    if let Ok(trigger) = triggers.get_Item(j) {
+                                        if let Ok(trigger_type) = trigger.Type() {
+                                            if trigger_type == TASK_TRIGGER_BOOT
+                                                || trigger_type == TASK_TRIGGER_LOGON
+                                                || trigger_type == TASK_TRIGGER_SESSION_STATE_CHANGE
+                                            {
+                                                found = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                found
+                            } else {
+                                false
+                            };
+
+                            if !has_startup_trigger {
+                                continue;
+                            }
+
+                            // Get task state
+                            let status = match task.State() {
+                                Ok(state) if state == TASK_STATE_DISABLED => ItemStatus::Disabled,
+                                Ok(state) if state == TASK_STATE_READY || state == TASK_STATE_RUNNING => {
+                                    ItemStatus::Enabled
+                                }
+                                _ => ItemStatus::Unknown,
+                            };
+
+                            // Get executable from actions
+                            let (executable, arguments) = if let Ok(actions) = definition.Actions() {
+                                let action_count = actions.Count().unwrap_or(0);
+                                if action_count > 0 {
+                                    if let Ok(action) = actions.get_Item(1) {
+                                        if let Ok(action_type) = action.Type() {
+                                            if action_type == TASK_ACTION_EXEC {
+                                                // Cast to IExecAction
+                                                if let Ok(exec_action) = action.cast::<windows::Win32::System::TaskScheduler::IExecAction>() {
+                                                    let exe = exec_action.Path()
+                                                        .ok()
+                                                        .map(|s| s.to_string());
+                                                    let args = exec_action.Arguments()
+                                                        .ok()
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(|s| {
+                                                            let arg_str = s.to_string();
+                                                            shell_words::split(&arg_str)
+                                                                .unwrap_or_else(|_| vec![arg_str])
+                                                        });
+                                                    (exe, args)
+                                                } else {
+                                                    (None, None)
+                                                }
+                                            } else {
+                                                (None, None)
+                                            }
+                                        } else {
+                                            (None, None)
+                                        }
+                                    } else {
+                                        (None, None)
+                                    }
+                                } else {
+                                    (None, None)
+                                }
+                            } else {
+                                (None, None)
+                            };
+
+                            // Determine scope (Microsoft tasks are system-level)
+                            let scope = if full_path.contains("\\Microsoft\\") {
+                                ItemScope::System
+                            } else {
+                                ItemScope::User
+                            };
+
+                            let item_location = ItemLocation {
+                                description: format!("Task Scheduler: {}", path),
+                                path: PathBuf::from(&full_path),
+                                requires_elevation: scope == ItemScope::System,
+                                read_only: false,
+                            };
+
+                            let mut item = StartupItem::new(
+                                name,
+                                status,
+                                ItemType::ScheduledTask,
+                                scope,
+                                item_location,
+                            );
+
+                            item.executable = executable.map(PathBuf::from);
+                            item.arguments = arguments;
+
+                            items.push(item);
+                        }
                     }
+                }
 
-                    let name = task.name().unwrap_or_else(|_| "Unknown".to_string());
-                    let full_path = if path == "\\" {
-                        format!("\\{}", name)
-                    } else {
-                        format!("{}\\{}", path, name)
-                    };
-
-                    // Determine status from task state
-                    let status = match task.state() {
-                        Ok(TaskState::Disabled) => ItemStatus::Disabled,
-                        Ok(TaskState::Ready) | Ok(TaskState::Running) => ItemStatus::Enabled,
-                        _ => ItemStatus::Unknown,
-                    };
-
-                    // Get executable from actions
-                    let (executable, arguments) = task.definition()
-                        .and_then(|def| def.actions().ok())
-                        .and_then(|actions| actions.iter().next())
-                        .and_then(|action| action.exec_action().ok())
-                        .map(|exec| {
-                            let exe = exec.path().ok();
-                            let args = exec.arguments().ok()
-                                .filter(|a| !a.is_empty())
-                                .map(|a| shell_words::split(&a).unwrap_or_else(|_| vec![a]));
-                            (exe, args)
-                        })
-                        .unwrap_or((None, None));
-
-                    // Determine scope (user tasks vs system)
-                    let scope = if full_path.contains("\\Microsoft\\") {
-                        ItemScope::System
-                    } else {
-                        ItemScope::User
-                    };
-
-                    let item_location = ItemLocation {
-                        description: format!("Task Scheduler: {}", path),
-                        path: PathBuf::from(&full_path),
-                        requires_elevation: scope == ItemScope::System,
-                        read_only: false,
-                    };
-
-                    let mut item = StartupItem::new(
-                        name,
-                        status,
-                        ItemType::ScheduledTask,
-                        scope,
-                        item_location,
-                    );
-
-                    item.executable = executable.map(PathBuf::from);
-                    item.arguments = arguments;
-
-                    items.push(item);
+                // Recursively scan subfolders
+                if let Ok(subfolders) = folder.GetFolders(0) {
+                    let count = subfolders.Count().unwrap_or(0);
+                    for i in 1..=count {
+                        if let Ok(subfolder) = subfolders.get_Item(windows::core::VARIANT::from(i)) {
+                            let subfolder_name = subfolder.Name()
+                                .map(|s| s.to_string())
+                                .unwrap_or_default();
+                            if !subfolder_name.is_empty() {
+                                let subfolder_path = if path == "\\" {
+                                    format!("\\{}", subfolder_name)
+                                } else {
+                                    format!("{}\\{}", path, subfolder_name)
+                                };
+                                self.scan_task_folder_com(&subfolder, &subfolder_path, items);
+                            }
+                        }
+                    }
                 }
             }
-
-            // Recursively scan subfolders
-            if let Ok(subfolders) = folder.get_folder_collection() {
-                for subfolder in subfolders {
-                    if let Ok(subfolder_name) = subfolder.name() {
-                        let subfolder_path = if path == "\\" {
-                            format!("\\{}", subfolder_name)
-                        } else {
-                            format!("{}\\{}", path, subfolder_name)
-                        };
-                        // Ignore errors for inaccessible folders
-                        let _ = self.scan_task_folder(&subfolder, &subfolder_path, items);
-                    }
-                }
-            }
-
-            Ok(())
         }
 
         /// Scan Windows services for auto-start services
@@ -980,70 +1089,94 @@ mod windows_impl {
             Ok(())
         }
 
-        /// Enable a scheduled task
+        /// Enable a scheduled task using windows-rs COM API
         fn enable_scheduled_task(&self, item: &StartupItem) -> Result<()> {
-            use planif::schedule::TaskScheduler;
-
-            // Check elevation for system tasks
-            if item.requires_elevation() && !self.is_elevated {
-                return Err(StartctlError::permission_denied(
-                    format!("enable '{}'", item.name),
-                    "Run as Administrator to modify system scheduled tasks",
-                ));
-            }
-
-            let ts = TaskScheduler::new()
-                .map_err(|e| StartctlError::Other(format!("Failed to connect to Task Scheduler: {}", e)))?;
-
-            // Get the task path from location
-            let task_path = item.location.path.to_string_lossy();
-
-            // Parse folder and task name from path
-            let (folder_path, task_name) = parse_task_path(&task_path);
-
-            let folder = ts.get_task_folder(&folder_path)
-                .map_err(|e| StartctlError::Other(format!("Failed to get task folder: {}", e)))?;
-
-            let task = folder.get_task(&task_name)
-                .map_err(|e| StartctlError::ItemNotFound { name: item.name.clone() })?;
-
-            task.enable()
-                .map_err(|e| StartctlError::Other(format!("Failed to enable task: {}", e)))?;
-
-            Ok(())
+            self.set_scheduled_task_enabled(item, true)
         }
 
-        /// Disable a scheduled task
+        /// Disable a scheduled task using windows-rs COM API
         fn disable_scheduled_task(&self, item: &StartupItem) -> Result<()> {
-            use planif::schedule::TaskScheduler;
+            self.set_scheduled_task_enabled(item, false)
+        }
+
+        /// Set the enabled state of a scheduled task
+        fn set_scheduled_task_enabled(&self, item: &StartupItem, enabled: bool) -> Result<()> {
+            use windows::core::BSTR;
+            use windows::Win32::Foundation::VARIANT_BOOL;
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CoUninitialize,
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+            };
+            use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
 
             // Check elevation for system tasks
             if item.requires_elevation() && !self.is_elevated {
+                let action = if enabled { "enable" } else { "disable" };
                 return Err(StartctlError::permission_denied(
-                    format!("disable '{}'", item.name),
+                    format!("{} '{}'", action, item.name),
                     "Run as Administrator to modify system scheduled tasks",
                 ));
             }
 
-            let ts = TaskScheduler::new()
-                .map_err(|e| StartctlError::Other(format!("Failed to connect to Task Scheduler: {}", e)))?;
-
             // Get the task path from location
             let task_path = item.location.path.to_string_lossy();
-
-            // Parse folder and task name from path
             let (folder_path, task_name) = parse_task_path(&task_path);
 
-            let folder = ts.get_task_folder(&folder_path)
-                .map_err(|e| StartctlError::Other(format!("Failed to get task folder: {}", e)))?;
+            unsafe {
+                // Initialize COM
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-            let task = folder.get_task(&task_name)
-                .map_err(|e| StartctlError::ItemNotFound { name: item.name.clone() })?;
+                let result = (|| -> Result<()> {
+                    // Create TaskScheduler instance
+                    let task_service: ITaskService = CoCreateInstance(
+                        &TaskScheduler,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    )
+                    .map_err(|e| StartctlError::Other(format!(
+                        "Failed to create TaskScheduler: {}",
+                        e
+                    )))?;
 
-            task.disable()
-                .map_err(|e| StartctlError::Other(format!("Failed to disable task: {}", e)))?;
+                    // Connect to local task scheduler
+                    task_service.Connect(
+                        windows::core::VARIANT::default(),
+                        windows::core::VARIANT::default(),
+                        windows::core::VARIANT::default(),
+                        windows::core::VARIANT::default(),
+                    )
+                    .map_err(|e| StartctlError::Other(format!(
+                        "Failed to connect to Task Scheduler: {}",
+                        e
+                    )))?;
 
-            Ok(())
+                    // Get the folder
+                    let folder = task_service.GetFolder(&BSTR::from(folder_path.as_str()))
+                        .map_err(|e| StartctlError::Other(format!(
+                            "Failed to get task folder '{}': {}",
+                            folder_path, e
+                        )))?;
+
+                    // Get the task
+                    let task = folder.GetTask(&BSTR::from(task_name.as_str()))
+                        .map_err(|_| StartctlError::ItemNotFound {
+                            name: item.name.clone(),
+                        })?;
+
+                    // Set enabled state
+                    let enabled_val = if enabled { VARIANT_BOOL(-1) } else { VARIANT_BOOL(0) };
+                    task.SetEnabled(enabled_val)
+                        .map_err(|e| {
+                            let action = if enabled { "enable" } else { "disable" };
+                            StartctlError::Other(format!("Failed to {} task: {}", action, e))
+                        })?;
+
+                    Ok(())
+                })();
+
+                CoUninitialize();
+                result
+            }
         }
 
         /// Enable a Windows service

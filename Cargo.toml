@@ -42,9 +42,10 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_Security",
     "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_System_TaskScheduler",
 ] }
 windows-service = "0.8"
-planif = "1.0"  # Task Scheduler 2.0 COM interfaces
 shell-words = "1.1"  # Command line parsing for Windows
 
 [dev-dependencies]

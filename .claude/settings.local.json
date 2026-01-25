@@ -6,7 +6,10 @@
       "Bash(cargo run:*)",
       "Bash(/Users/fterry/code/startctl/target/release/startctl list:*)",
       "Bash(tree:*)",
-      "Bash(./target/release/startctl:*)"
+      "Bash(./target/release/startctl:*)",
+      "WebSearch",
+      "WebFetch(domain:docs.rs)",
+      "WebFetch(domain:microsoft.github.io)"
     ]
   }
 }
