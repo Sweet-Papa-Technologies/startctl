@@ -292,7 +292,7 @@ Copyright 2024-2026 Sweet Papa Technologies LLC
 
 ## Author
 
-Created by [Forrester Terry](https://github.com/fterry) at [Sweet Papa Technologies LLC](https://sweetpapatech.com)
+Created by [Forrester Terry](https://github.com/SweetPapa) at [Sweet Papa Technologies LLC](https://sweetpapatechnologies.com)
 
 ## Acknowledgments
 
