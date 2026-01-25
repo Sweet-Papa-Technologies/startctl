@@ -296,6 +296,7 @@ mod windows_impl {
         /// Scan registry for startup items
         fn scan_registry(&self, scope: ItemScope) -> Vec<StartupItem> {
             let mut items = Vec::new();
+            let debug = std::env::var("STARTCTL_DEBUG").is_ok();
 
             for location in self.get_registry_locations() {
                 // Filter by scope
@@ -303,11 +304,23 @@ mod windows_impl {
                     continue;
                 }
 
+                if debug {
+                    eprintln!("DEBUG: Scanning registry {}\\{}", location.hive_name, location.key_path);
+                }
+
                 // Scan enabled items
-                items.extend(self.scan_registry_key(&location, false));
+                let enabled = self.scan_registry_key(&location, false);
+                if debug && !enabled.is_empty() {
+                    eprintln!("DEBUG:   Found {} enabled items", enabled.len());
+                }
+                items.extend(enabled);
 
                 // Also scan disabled (backup) keys
-                items.extend(self.scan_registry_key(&location, true));
+                let disabled = self.scan_registry_key(&location, true);
+                if debug && !disabled.is_empty() {
+                    eprintln!("DEBUG:   Found {} disabled items", disabled.len());
+                }
+                items.extend(disabled);
             }
 
             items
@@ -404,19 +417,32 @@ mod windows_impl {
         /// Scan startup folders for shortcut files
         fn scan_startup_folders(&self, scope: ItemScope) -> Vec<StartupItem> {
             let mut items = Vec::new();
+            let debug = std::env::var("STARTCTL_DEBUG").is_ok();
 
             for location in self.get_startup_folder_locations() {
                 if !scope_matches(scope, location.scope) {
                     continue;
                 }
 
+                if debug {
+                    eprintln!("DEBUG: Checking startup folder: {}", location.path.display());
+                }
+
                 if !location.path.exists() {
+                    if debug {
+                        eprintln!("DEBUG:   Folder does not exist");
+                    }
                     continue;
                 }
 
                 let entries = match fs::read_dir(&location.path) {
                     Ok(e) => e,
-                    Err(_) => continue,
+                    Err(e) => {
+                        if debug {
+                            eprintln!("DEBUG:   Failed to read folder: {}", e);
+                        }
+                        continue;
+                    }
                 };
 
                 for entry in entries.filter_map(|e| e.ok()) {
@@ -512,10 +538,18 @@ mod windows_impl {
         /// Scan scheduled tasks for startup tasks
         fn scan_scheduled_tasks(&self, scope: ItemScope) -> Vec<StartupItem> {
             let mut items = Vec::new();
+            let debug = std::env::var("STARTCTL_DEBUG").is_ok();
+
+            if debug {
+                eprintln!("DEBUG: Scanning scheduled tasks...");
+            }
 
             // Use windows-rs COM API to enumerate tasks
             match self.enumerate_startup_tasks() {
                 Ok(tasks) => {
+                    if debug {
+                        eprintln!("DEBUG: enumerate_startup_tasks returned {} tasks", tasks.len());
+                    }
                     for task in tasks {
                         if scope_matches(scope, task.scope) {
                             items.push(task);
@@ -524,8 +558,8 @@ mod windows_impl {
                 }
                 Err(e) => {
                     // Log but don't fail - Task Scheduler might not be available
-                    if std::env::var("STARTCTL_DEBUG").is_ok() {
-                        eprintln!("Warning: Could not enumerate scheduled tasks: {}", e);
+                    if debug {
+                        eprintln!("DEBUG: Could not enumerate scheduled tasks: {}", e);
                     }
                 }
             }
@@ -772,8 +806,13 @@ mod windows_impl {
 
         /// Scan Windows services for auto-start services
         fn scan_services(&self, scope: ItemScope) -> Vec<StartupItem> {
+            let debug = std::env::var("STARTCTL_DEBUG").is_ok();
+
             // Only include in System scope
             if !scope_matches(scope, ItemScope::System) {
+                if debug {
+                    eprintln!("DEBUG: Skipping services scan (scope filter)");
+                }
                 return Vec::new();
             }
 
@@ -783,8 +822,17 @@ mod windows_impl {
             let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
             let services_key = match hklm.open_subkey(SERVICES_KEY) {
                 Ok(k) => k,
-                Err(_) => return items,
+                Err(e) => {
+                    if debug {
+                        eprintln!("DEBUG: Failed to open services key: {}", e);
+                    }
+                    return items;
+                }
             };
+
+            if debug {
+                eprintln!("DEBUG: Scanning services registry key");
+            }
 
             for subkey_name in services_key.enum_keys().filter_map(|r| r.ok()) {
                 let service_key = match services_key.open_subkey(&subkey_name) {
@@ -1393,12 +1441,36 @@ mod windows_impl {
     impl StartupManager for WindowsManager {
         fn list(&self, scope: ItemScope) -> Result<Vec<StartupItem>> {
             let mut items = Vec::new();
+            let debug = std::env::var("STARTCTL_DEBUG").is_ok();
 
             // Scan all sources
-            items.extend(self.scan_registry(scope));
-            items.extend(self.scan_startup_folders(scope));
-            items.extend(self.scan_scheduled_tasks(scope));
-            items.extend(self.scan_services(scope));
+            let registry_items = self.scan_registry(scope);
+            if debug {
+                eprintln!("DEBUG: Found {} registry items", registry_items.len());
+            }
+            items.extend(registry_items);
+
+            let folder_items = self.scan_startup_folders(scope);
+            if debug {
+                eprintln!("DEBUG: Found {} startup folder items", folder_items.len());
+            }
+            items.extend(folder_items);
+
+            let task_items = self.scan_scheduled_tasks(scope);
+            if debug {
+                eprintln!("DEBUG: Found {} scheduled task items", task_items.len());
+            }
+            items.extend(task_items);
+
+            let service_items = self.scan_services(scope);
+            if debug {
+                eprintln!("DEBUG: Found {} service items", service_items.len());
+            }
+            items.extend(service_items);
+
+            if debug {
+                eprintln!("DEBUG: Total items: {}", items.len());
+            }
 
             // Sort by name
             items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
