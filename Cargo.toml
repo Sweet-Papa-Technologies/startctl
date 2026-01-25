@@ -28,7 +28,7 @@ comfy-table = "7"
 console = "0.15"
 
 # Path handling
-directories = "5"
+directories = "6"
 
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]
