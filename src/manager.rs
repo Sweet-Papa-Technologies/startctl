@@ -67,7 +67,9 @@ pub fn create_manager() -> Box<dyn StartupManager> {
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        compile_error!("startctl only supports macOS and Windows");
+        // Return stub manager for unsupported platforms
+        // This allows the binary to compile and show help/version info
+        Box::new(crate::platform::unsupported::UnsupportedManager::new())
     }
 }
 
@@ -82,5 +84,7 @@ mod tests {
         assert_eq!(manager.platform_name(), "macOS");
         #[cfg(target_os = "windows")]
         assert_eq!(manager.platform_name(), "Windows");
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert_eq!(manager.platform_name(), "Unsupported");
     }
 }

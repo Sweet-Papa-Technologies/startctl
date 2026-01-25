@@ -66,6 +66,24 @@ fn run() -> Result<()> {
     // Create the platform-specific manager
     let manager = create_manager();
 
+    // Warn on unsupported platforms
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if use_color {
+            eprintln!(
+                "{} startctl is designed for macOS and Windows. Running on {} will not manage startup items.",
+                style("Warning:").yellow().bold(),
+                std::env::consts::OS
+            );
+        } else {
+            eprintln!(
+                "Warning: startctl is designed for macOS and Windows. Running on {} will not manage startup items.",
+                std::env::consts::OS
+            );
+        }
+        eprintln!();
+    }
+
     match cli.command {
         Commands::List { user, system, json } => {
             let scope = if user {
