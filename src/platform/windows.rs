@@ -545,34 +545,51 @@ mod windows_impl {
             }
 
             // Use catch_unwind to prevent panics in COM code from crashing the program
+            if debug {
+                eprintln!("DEBUG:   About to call enumerate_startup_tasks...");
+            }
+
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.enumerate_startup_tasks()
             }));
 
+            if debug {
+                eprintln!("DEBUG:   catch_unwind completed, processing result...");
+            }
+
             match result {
                 Ok(Ok(tasks)) => {
                     if debug {
-                        eprintln!("DEBUG: enumerate_startup_tasks returned {} tasks", tasks.len());
+                        eprintln!("DEBUG:   enumerate_startup_tasks returned {} tasks", tasks.len());
                     }
-                    for task in tasks {
+                    for (i, task) in tasks.into_iter().enumerate() {
+                        if debug && i % 10 == 0 {
+                            eprintln!("DEBUG:   Processing task {}", i);
+                        }
                         if scope_matches(scope, task.scope) {
                             items.push(task);
                         }
+                    }
+                    if debug {
+                        eprintln!("DEBUG:   Done processing tasks, {} items matched scope", items.len());
                     }
                 }
                 Ok(Err(e)) => {
                     // Log but don't fail - Task Scheduler might not be available
                     if debug {
-                        eprintln!("DEBUG: Could not enumerate scheduled tasks: {}", e);
+                        eprintln!("DEBUG:   Could not enumerate scheduled tasks: {}", e);
                     }
                 }
                 Err(panic_info) => {
                     if debug {
-                        eprintln!("DEBUG: Panic in scheduled tasks scanning: {:?}", panic_info);
+                        eprintln!("DEBUG:   Panic in scheduled tasks scanning: {:?}", panic_info);
                     }
                 }
             }
 
+            if debug {
+                eprintln!("DEBUG:   Returning {} scheduled task items", items.len());
+            }
             items
         }
 
@@ -657,11 +674,23 @@ mod windows_impl {
 
                 if debug {
                     eprintln!("DEBUG:   Done scanning, found {} startup tasks", items.len());
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
+                    eprintln!("DEBUG:   Calling CoUninitialize...");
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
                 }
 
                 CoUninitialize();
+
+                if debug {
+                    eprintln!("DEBUG:   CoUninitialize completed, returning from enumerate_startup_tasks");
+                    let _ = std::io::Write::flush(&mut std::io::stderr());
+                }
             }
 
+            if debug {
+                eprintln!("DEBUG:   About to return Ok(items) with {} items", items.len());
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+            }
             Ok(items)
         }
 
