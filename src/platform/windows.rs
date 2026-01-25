@@ -603,6 +603,7 @@ mod windows_impl {
             use windows::Win32::System::TaskScheduler::{
                 ITaskService, TaskScheduler,
             };
+            use windows::Win32::System::Variant::VARIANT;
 
             let debug = std::env::var("STARTCTL_DEBUG").is_ok();
             let mut items = Vec::new();
@@ -631,12 +632,13 @@ mod windows_impl {
                     if debug {
                         eprintln!("DEBUG:   Connecting to Task Scheduler...");
                     }
-                    // Connect to local task scheduler
+                    // Connect to local task scheduler (empty VARIANT = local connection)
+                    let empty_var = VARIANT::default();
                     task_service.Connect(
-                        &windows::core::VARIANT::default(),
-                        &windows::core::VARIANT::default(),
-                        &windows::core::VARIANT::default(),
-                        &windows::core::VARIANT::default(),
+                        &empty_var,
+                        &empty_var,
+                        &empty_var,
+                        &empty_var,
                     ).map_err(|e| StartctlError::Other(format!(
                         "Failed to connect to Task Scheduler: {}", e
                     )))?;
@@ -701,14 +703,18 @@ mod windows_impl {
                 TASK_STATE_DISABLED, TASK_STATE_READY, TASK_STATE_RUNNING,
                 TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_TRIGGER_SESSION_STATE_CHANGE,
                 TASK_ACTION_EXEC, TASK_TRIGGER_TYPE2, TASK_ACTION_TYPE,
+                IRegisteredTask, ITaskFolder,
             };
+            use windows::Win32::System::Variant::VARIANT;
 
             unsafe {
                 // Get tasks in this folder (0 = exclude hidden, 1 = include hidden)
                 if let Ok(tasks) = folder.GetTasks(0) {
                     let count = tasks.Count().unwrap_or(0);
                     for i in 1..=count {
-                        if let Ok(task) = tasks.get_Item(&windows::core::VARIANT::from(i)) {
+                        let index_var = VARIANT::from(i);
+                        if let Ok(task) = tasks.Item(&index_var) {
+                            let task: IRegisteredTask = task;
                             // Get task name
                             let name = task.Name()
                                 .map(|s| s.to_string())
@@ -839,7 +845,9 @@ mod windows_impl {
                 if let Ok(subfolders) = folder.GetFolders(0) {
                     let count = subfolders.Count().unwrap_or(0);
                     for i in 1..=count {
-                        if let Ok(subfolder) = subfolders.get_Item(&windows::core::VARIANT::from(i)) {
+                        let index_var = VARIANT::from(i);
+                        if let Ok(subfolder) = subfolders.Item(&index_var) {
+                            let subfolder: ITaskFolder = subfolder;
                             let subfolder_name = subfolder.Name()
                                 .map(|s| s.to_string())
                                 .unwrap_or_default();
@@ -1211,6 +1219,7 @@ mod windows_impl {
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
             };
             use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
+            use windows::Win32::System::Variant::VARIANT;
 
             // Check elevation for system tasks
             if item.requires_elevation() && !self.is_elevated {
@@ -1241,12 +1250,13 @@ mod windows_impl {
                         e
                     )))?;
 
-                    // Connect to local task scheduler
+                    // Connect to local task scheduler (empty VARIANT = local connection)
+                    let empty_var = VARIANT::default();
                     task_service.Connect(
-                        &windows::core::VARIANT::default(),
-                        &windows::core::VARIANT::default(),
-                        &windows::core::VARIANT::default(),
-                        &windows::core::VARIANT::default(),
+                        &empty_var,
+                        &empty_var,
+                        &empty_var,
+                        &empty_var,
                     )
                     .map_err(|e| StartctlError::Other(format!(
                         "Failed to connect to Task Scheduler: {}",
