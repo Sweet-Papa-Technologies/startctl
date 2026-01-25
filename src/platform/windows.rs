@@ -713,7 +713,7 @@ mod windows_impl {
                     let count = tasks.Count().unwrap_or(0);
                     for i in 1..=count {
                         let index_var = VARIANT::from(i);
-                        if let Ok(task) = tasks.Item(&index_var) {
+                        if let Ok(task) = tasks.get_Item(&index_var) {
                             let task: IRegisteredTask = task;
                             // Get task name
                             let name = task.Name()
@@ -846,7 +846,7 @@ mod windows_impl {
                     let count = subfolders.Count().unwrap_or(0);
                     for i in 1..=count {
                         let index_var = VARIANT::from(i);
-                        if let Ok(subfolder) = subfolders.Item(&index_var) {
+                        if let Ok(subfolder) = subfolders.get_Item(&index_var) {
                             let subfolder: ITaskFolder = subfolder;
                             let subfolder_name = subfolder.Name()
                                 .map(|s| s.to_string())
