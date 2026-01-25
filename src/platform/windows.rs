@@ -544,9 +544,13 @@ mod windows_impl {
                 eprintln!("DEBUG: Scanning scheduled tasks...");
             }
 
-            // Use windows-rs COM API to enumerate tasks
-            match self.enumerate_startup_tasks() {
-                Ok(tasks) => {
+            // Use catch_unwind to prevent panics in COM code from crashing the program
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.enumerate_startup_tasks()
+            }));
+
+            match result {
+                Ok(Ok(tasks)) => {
                     if debug {
                         eprintln!("DEBUG: enumerate_startup_tasks returned {} tasks", tasks.len());
                     }
@@ -556,10 +560,15 @@ mod windows_impl {
                         }
                     }
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     // Log but don't fail - Task Scheduler might not be available
                     if debug {
                         eprintln!("DEBUG: Could not enumerate scheduled tasks: {}", e);
+                    }
+                }
+                Err(panic_info) => {
+                    if debug {
+                        eprintln!("DEBUG: Panic in scheduled tasks scanning: {:?}", panic_info);
                     }
                 }
             }
@@ -578,12 +587,19 @@ mod windows_impl {
                 ITaskService, TaskScheduler,
             };
 
+            let debug = std::env::var("STARTCTL_DEBUG").is_ok();
             let mut items = Vec::new();
 
             unsafe {
+                if debug {
+                    eprintln!("DEBUG:   Initializing COM...");
+                }
                 // Initialize COM
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
+                if debug {
+                    eprintln!("DEBUG:   Creating TaskScheduler instance...");
+                }
                 // Create TaskScheduler instance
                 let task_service: ITaskService = match CoCreateInstance(
                     &TaskScheduler,
@@ -600,6 +616,9 @@ mod windows_impl {
                     }
                 };
 
+                if debug {
+                    eprintln!("DEBUG:   Connecting to Task Scheduler...");
+                }
                 // Connect to local task scheduler
                 if let Err(e) = task_service.Connect(
                     &windows::core::VARIANT::default(),
@@ -614,6 +633,9 @@ mod windows_impl {
                     )));
                 }
 
+                if debug {
+                    eprintln!("DEBUG:   Getting root folder...");
+                }
                 // Get root folder
                 let root_path = BSTR::from("\\");
                 let root_folder = match task_service.GetFolder(&root_path) {
@@ -627,8 +649,15 @@ mod windows_impl {
                     }
                 };
 
+                if debug {
+                    eprintln!("DEBUG:   Scanning task folders recursively...");
+                }
                 // Recursively scan folders
                 self.scan_task_folder_com(&root_folder, "\\", &mut items);
+
+                if debug {
+                    eprintln!("DEBUG:   Done scanning, found {} startup tasks", items.len());
+                }
 
                 CoUninitialize();
             }
@@ -1456,7 +1485,15 @@ mod windows_impl {
             }
             items.extend(folder_items);
 
-            let task_items = self.scan_scheduled_tasks(scope);
+            // Skip scheduled tasks if STARTCTL_NO_TASKS is set (workaround for COM issues)
+            let task_items = if std::env::var("STARTCTL_NO_TASKS").is_ok() {
+                if debug {
+                    eprintln!("DEBUG: Skipping scheduled tasks (STARTCTL_NO_TASKS is set)");
+                }
+                Vec::new()
+            } else {
+                self.scan_scheduled_tasks(scope)
+            };
             if debug {
                 eprintln!("DEBUG: Found {} scheduled task items", task_items.len());
             }
