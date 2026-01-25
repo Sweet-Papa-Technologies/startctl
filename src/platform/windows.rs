@@ -1,0 +1,1591 @@
+//! Windows startup manager implementation
+//!
+//! This module handles Windows-specific startup items including:
+//! - Registry Run keys (HKCU and HKLM, including RunOnce and Wow6432Node)
+//! - Startup folders (user and common)
+//! - Scheduled Tasks (via planif crate)
+//! - Windows Services (auto-start)
+//!
+//! The implementation uses a backup-based enable/disable pattern similar to
+//! Sysinternals Autoruns, allowing non-destructive toggling of startup items.
+
+use crate::error::{Result, StartctlError};
+use crate::manager::StartupManager;
+use crate::types::{ItemScope, ItemStatus, StartupItem};
+#[cfg(windows)]
+use crate::types::{ItemLocation, ItemType};
+use std::path::Path;
+
+// ============================================================================
+// Stub implementation for non-Windows platforms
+// ============================================================================
+
+#[cfg(not(windows))]
+pub struct WindowsManager;
+
+#[cfg(not(windows))]
+impl WindowsManager {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(not(windows))]
+impl Default for WindowsManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(not(windows))]
+impl StartupManager for WindowsManager {
+    fn list(&self, _scope: ItemScope) -> Result<Vec<StartupItem>> {
+        Err(StartctlError::UnsupportedPlatform {
+            operation: "list (Windows implementation not available on this platform)".to_string(),
+        })
+    }
+
+    fn enable(&self, name: &str) -> Result<()> {
+        Err(StartctlError::UnsupportedPlatform {
+            operation: format!(
+                "enable '{}' (Windows implementation not available on this platform)",
+                name
+            ),
+        })
+    }
+
+    fn disable(&self, name: &str) -> Result<()> {
+        Err(StartctlError::UnsupportedPlatform {
+            operation: format!(
+                "disable '{}' (Windows implementation not available on this platform)",
+                name
+            ),
+        })
+    }
+
+    fn status(&self, name: &str) -> Result<ItemStatus> {
+        Err(StartctlError::UnsupportedPlatform {
+            operation: format!(
+                "status '{}' (Windows implementation not available on this platform)",
+                name
+            ),
+        })
+    }
+
+    fn info(&self, name: &str) -> Result<StartupItem> {
+        Err(StartctlError::UnsupportedPlatform {
+            operation: format!(
+                "info '{}' (Windows implementation not available on this platform)",
+                name
+            ),
+        })
+    }
+
+    fn add(&self, _executable: &Path, name: &str, _scope: ItemScope) -> Result<()> {
+        Err(StartctlError::UnsupportedPlatform {
+            operation: format!(
+                "add '{}' (Windows implementation not available on this platform)",
+                name
+            ),
+        })
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        Err(StartctlError::UnsupportedPlatform {
+            operation: format!(
+                "remove '{}' (Windows implementation not available on this platform)",
+                name
+            ),
+        })
+    }
+
+    fn can_modify_system(&self) -> bool {
+        false
+    }
+
+    fn platform_name(&self) -> &'static str {
+        "Windows"
+    }
+}
+
+// ============================================================================
+// Full Windows implementation
+// ============================================================================
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use crate::types::{ItemDetails, RegistryDetails, ServiceDetails};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    // Registry key paths
+    const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    const RUN_ONCE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+    const WOW6432_RUN_KEY: &str = r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run";
+    const WOW6432_RUN_ONCE_KEY: &str =
+        r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce";
+
+    // Backup key suffix for disabled items (like Autoruns)
+    const DISABLED_SUFFIX: &str = "-AutorunsDisabled";
+
+    // Service registry path
+    const SERVICES_KEY: &str = r"SYSTEM\CurrentControlSet\Services";
+
+    /// Startup folder location info
+    struct StartupFolderLocation {
+        path: PathBuf,
+        scope: ItemScope,
+        requires_elevation: bool,
+        description: &'static str,
+    }
+
+    /// Registry location info for scanning
+    struct RegistryLocation {
+        hive: winreg::HKEY,
+        hive_name: &'static str,
+        key_path: &'static str,
+        scope: ItemScope,
+        requires_elevation: bool,
+        is_run_once: bool,
+        is_wow64: bool,
+    }
+
+    /// Windows startup manager
+    pub struct WindowsManager {
+        /// Whether running with administrator privileges
+        is_elevated: bool,
+        /// Cache of items for quick lookup
+        item_cache: RefCell<HashMap<String, StartupItem>>,
+    }
+
+    impl WindowsManager {
+        /// Create a new Windows startup manager
+        pub fn new() -> Self {
+            Self {
+                is_elevated: is_elevated(),
+                item_cache: RefCell::new(HashMap::new()),
+            }
+        }
+
+        /// Get all registry locations to scan
+        fn get_registry_locations(&self) -> Vec<RegistryLocation> {
+            vec![
+                // User Run keys (HKCU) - no elevation needed
+                RegistryLocation {
+                    hive: HKEY_CURRENT_USER,
+                    hive_name: "HKCU",
+                    key_path: RUN_KEY,
+                    scope: ItemScope::User,
+                    requires_elevation: false,
+                    is_run_once: false,
+                    is_wow64: false,
+                },
+                RegistryLocation {
+                    hive: HKEY_CURRENT_USER,
+                    hive_name: "HKCU",
+                    key_path: RUN_ONCE_KEY,
+                    scope: ItemScope::User,
+                    requires_elevation: false,
+                    is_run_once: true,
+                    is_wow64: false,
+                },
+                // User 32-bit Run keys (WOW6432Node)
+                RegistryLocation {
+                    hive: HKEY_CURRENT_USER,
+                    hive_name: "HKCU",
+                    key_path: WOW6432_RUN_KEY,
+                    scope: ItemScope::User,
+                    requires_elevation: false,
+                    is_run_once: false,
+                    is_wow64: true,
+                },
+                RegistryLocation {
+                    hive: HKEY_CURRENT_USER,
+                    hive_name: "HKCU",
+                    key_path: WOW6432_RUN_ONCE_KEY,
+                    scope: ItemScope::User,
+                    requires_elevation: false,
+                    is_run_once: true,
+                    is_wow64: true,
+                },
+                // System Run keys (HKLM) - need elevation to modify
+                RegistryLocation {
+                    hive: HKEY_LOCAL_MACHINE,
+                    hive_name: "HKLM",
+                    key_path: RUN_KEY,
+                    scope: ItemScope::System,
+                    requires_elevation: true,
+                    is_run_once: false,
+                    is_wow64: false,
+                },
+                RegistryLocation {
+                    hive: HKEY_LOCAL_MACHINE,
+                    hive_name: "HKLM",
+                    key_path: RUN_ONCE_KEY,
+                    scope: ItemScope::System,
+                    requires_elevation: true,
+                    is_run_once: true,
+                    is_wow64: false,
+                },
+                // System 32-bit Run keys (WOW6432Node)
+                RegistryLocation {
+                    hive: HKEY_LOCAL_MACHINE,
+                    hive_name: "HKLM",
+                    key_path: WOW6432_RUN_KEY,
+                    scope: ItemScope::System,
+                    requires_elevation: true,
+                    is_run_once: false,
+                    is_wow64: true,
+                },
+                RegistryLocation {
+                    hive: HKEY_LOCAL_MACHINE,
+                    hive_name: "HKLM",
+                    key_path: WOW6432_RUN_ONCE_KEY,
+                    scope: ItemScope::System,
+                    requires_elevation: true,
+                    is_run_once: true,
+                    is_wow64: true,
+                },
+            ]
+        }
+
+        /// Get startup folder locations
+        fn get_startup_folder_locations(&self) -> Vec<StartupFolderLocation> {
+            let mut locations = Vec::new();
+
+            // User startup folder: %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                let user_startup = PathBuf::from(appdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("Startup");
+                locations.push(StartupFolderLocation {
+                    path: user_startup,
+                    scope: ItemScope::User,
+                    requires_elevation: false,
+                    description: "User Startup Folder",
+                });
+            }
+
+            // Common startup folder: %ProgramData%\Microsoft\Windows\Start Menu\Programs\Startup
+            if let Some(programdata) = std::env::var_os("ProgramData") {
+                let common_startup = PathBuf::from(programdata)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("Startup");
+                locations.push(StartupFolderLocation {
+                    path: common_startup,
+                    scope: ItemScope::System,
+                    requires_elevation: true,
+                    description: "Common Startup Folder",
+                });
+            }
+
+            locations
+        }
+
+        /// Scan registry for startup items
+        fn scan_registry(&self, scope: ItemScope) -> Vec<StartupItem> {
+            let mut items = Vec::new();
+
+            for location in self.get_registry_locations() {
+                // Filter by scope
+                if !scope_matches(scope, location.scope) {
+                    continue;
+                }
+
+                // Scan enabled items
+                items.extend(self.scan_registry_key(&location, false));
+
+                // Also scan disabled (backup) keys
+                items.extend(self.scan_registry_key(&location, true));
+            }
+
+            items
+        }
+
+        /// Scan a specific registry key for startup items
+        fn scan_registry_key(
+            &self,
+            location: &RegistryLocation,
+            scan_disabled: bool,
+        ) -> Vec<StartupItem> {
+            let mut items = Vec::new();
+
+            let key_path = if scan_disabled {
+                format!("{}{}", location.key_path, DISABLED_SUFFIX)
+            } else {
+                location.key_path.to_string()
+            };
+
+            let hkey = RegKey::predef(location.hive);
+            let run_key = match hkey.open_subkey(&key_path) {
+                Ok(k) => k,
+                Err(_) => return items, // Key doesn't exist, which is fine
+            };
+
+            for result in run_key.enum_values() {
+                let (name, value) = match result {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+
+                // Skip empty names
+                if name.is_empty() {
+                    continue;
+                }
+
+                // Extract string value
+                let value_data = match extract_reg_string(&value) {
+                    Some(s) => s,
+                    None => continue,
+                };
+
+                // Parse command line to extract executable and arguments
+                let (executable, arguments) = parse_windows_command_line(&value_data);
+
+                // Build description
+                let mut description = format!("{}\\{}", location.hive_name, location.key_path);
+                if location.is_run_once {
+                    description.push_str(" (RunOnce)");
+                }
+                if location.is_wow64 {
+                    description.push_str(" (32-bit)");
+                }
+                if scan_disabled {
+                    description.push_str(" [Disabled]");
+                }
+
+                let item_location = ItemLocation {
+                    description,
+                    path: PathBuf::from(format!("{}\\{}", location.hive_name, key_path)),
+                    requires_elevation: location.requires_elevation,
+                    read_only: false,
+                };
+
+                let status = if scan_disabled {
+                    ItemStatus::Disabled
+                } else {
+                    ItemStatus::Enabled
+                };
+
+                let mut item = StartupItem::new(
+                    name.clone(),
+                    status,
+                    ItemType::RegistryRun,
+                    location.scope,
+                    item_location,
+                );
+
+                item.executable = executable.map(PathBuf::from);
+                item.arguments = arguments;
+                item.details = Some(ItemDetails::Registry(RegistryDetails {
+                    hive: location.hive_name.to_string(),
+                    key_path: location.key_path.to_string(),
+                    value_name: name,
+                    value_data,
+                }));
+
+                items.push(item);
+            }
+
+            items
+        }
+
+        /// Scan startup folders for shortcut files
+        fn scan_startup_folders(&self, scope: ItemScope) -> Vec<StartupItem> {
+            let mut items = Vec::new();
+
+            for location in self.get_startup_folder_locations() {
+                if !scope_matches(scope, location.scope) {
+                    continue;
+                }
+
+                if !location.path.exists() {
+                    continue;
+                }
+
+                let entries = match fs::read_dir(&location.path) {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let path = entry.path();
+                    let file_name = match path.file_name().and_then(|n| n.to_str()) {
+                        Some(n) => n.to_string(),
+                        None => continue,
+                    };
+
+                    // Check if it's a .lnk file (or .disabled extension for disabled items)
+                    let (is_disabled, effective_name) = if file_name.ends_with(".lnk.disabled") {
+                        (true, file_name.trim_end_matches(".disabled").to_string())
+                    } else if file_name.ends_with(".lnk") {
+                        (false, file_name.clone())
+                    } else {
+                        // Not a shortcut, but include other executables
+                        if path.extension().is_some_and(|e| {
+                            e.eq_ignore_ascii_case("exe")
+                                || e.eq_ignore_ascii_case("bat")
+                                || e.eq_ignore_ascii_case("cmd")
+                        }) {
+                            (false, file_name.clone())
+                        } else if file_name.ends_with(".disabled") {
+                            // Check if original was executable
+                            let original = file_name.trim_end_matches(".disabled");
+                            let ext = Path::new(original)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("");
+                            if ext.eq_ignore_ascii_case("exe")
+                                || ext.eq_ignore_ascii_case("bat")
+                                || ext.eq_ignore_ascii_case("cmd")
+                            {
+                                (true, original.to_string())
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    };
+
+                    // Use filename without extension as the name
+                    let name = Path::new(&effective_name)
+                        .file_stem()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&file_name)
+                        .to_string();
+
+                    let mut description = location.description.to_string();
+                    if is_disabled {
+                        description.push_str(" [Disabled]");
+                    }
+
+                    let item_location = ItemLocation {
+                        description,
+                        path: path.clone(),
+                        requires_elevation: location.requires_elevation,
+                        read_only: false,
+                    };
+
+                    let status = if is_disabled {
+                        ItemStatus::Disabled
+                    } else {
+                        ItemStatus::Enabled
+                    };
+
+                    let mut item = StartupItem::new(
+                        name,
+                        status,
+                        ItemType::StartupFolder,
+                        location.scope,
+                        item_location,
+                    );
+
+                    // For .lnk files, try to resolve the target
+                    // Note: Full .lnk parsing requires COM interfaces; simplified here
+                    if effective_name.ends_with(".lnk") {
+                        // Store the shortcut path; full resolution would need IShellLink COM
+                        item.executable = Some(path.clone());
+                        item.label = Some(format!("Shortcut: {}", effective_name));
+                    } else {
+                        item.executable = Some(path.clone());
+                    }
+
+                    items.push(item);
+                }
+            }
+
+            items
+        }
+
+        /// Scan scheduled tasks for startup tasks
+        fn scan_scheduled_tasks(&self, scope: ItemScope) -> Vec<StartupItem> {
+            let mut items = Vec::new();
+
+            // Use planif crate to enumerate tasks with logon/boot triggers
+            match self.enumerate_startup_tasks() {
+                Ok(tasks) => {
+                    for task in tasks {
+                        if scope_matches(scope, task.scope) {
+                            items.push(task);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Log but don't fail - Task Scheduler might not be available
+                    if std::env::var("STARTCTL_DEBUG").is_ok() {
+                        eprintln!("Warning: Could not enumerate scheduled tasks: {}", e);
+                    }
+                }
+            }
+
+            items
+        }
+
+        /// Enumerate scheduled tasks with startup triggers
+        fn enumerate_startup_tasks(&self) -> Result<Vec<StartupItem>> {
+            use planif::schedule::TaskScheduler;
+            use planif::enums::TriggerType;
+
+            let mut items = Vec::new();
+
+            let ts = TaskScheduler::new()
+                .map_err(|e| StartctlError::Other(format!("Failed to connect to Task Scheduler: {}", e)))?;
+
+            // Get root folder
+            let folder = ts.get_task_folder("\\")
+                .map_err(|e| StartctlError::Other(format!("Failed to get task folder: {}", e)))?;
+
+            // Recursively scan folders
+            self.scan_task_folder(&folder, "\\", &mut items)?;
+
+            Ok(items)
+        }
+
+        /// Recursively scan a task folder
+        fn scan_task_folder(
+            &self,
+            folder: &planif::schedule::TaskFolder,
+            path: &str,
+            items: &mut Vec<StartupItem>,
+        ) -> Result<()> {
+            use planif::enums::TaskState;
+
+            // Get tasks in this folder
+            if let Ok(tasks) = folder.get_tasks() {
+                for task in tasks {
+                    // Check if task has logon or boot triggers
+                    let has_startup_trigger = task.definition()
+                        .and_then(|def| def.triggers().ok())
+                        .map(|triggers| {
+                            triggers.iter().any(|t| {
+                                matches!(
+                                    t.trigger_type(),
+                                    Ok(planif::enums::TriggerType::Logon) |
+                                    Ok(planif::enums::TriggerType::Boot) |
+                                    Ok(planif::enums::TriggerType::SessionStateChange)
+                                )
+                            })
+                        })
+                        .unwrap_or(false);
+
+                    if !has_startup_trigger {
+                        continue;
+                    }
+
+                    let name = task.name().unwrap_or_else(|_| "Unknown".to_string());
+                    let full_path = if path == "\\" {
+                        format!("\\{}", name)
+                    } else {
+                        format!("{}\\{}", path, name)
+                    };
+
+                    // Determine status from task state
+                    let status = match task.state() {
+                        Ok(TaskState::Disabled) => ItemStatus::Disabled,
+                        Ok(TaskState::Ready) | Ok(TaskState::Running) => ItemStatus::Enabled,
+                        _ => ItemStatus::Unknown,
+                    };
+
+                    // Get executable from actions
+                    let (executable, arguments) = task.definition()
+                        .and_then(|def| def.actions().ok())
+                        .and_then(|actions| actions.iter().next())
+                        .and_then(|action| action.exec_action().ok())
+                        .map(|exec| {
+                            let exe = exec.path().ok();
+                            let args = exec.arguments().ok()
+                                .filter(|a| !a.is_empty())
+                                .map(|a| shell_words::split(&a).unwrap_or_else(|_| vec![a]));
+                            (exe, args)
+                        })
+                        .unwrap_or((None, None));
+
+                    // Determine scope (user tasks vs system)
+                    let scope = if full_path.contains("\\Microsoft\\") {
+                        ItemScope::System
+                    } else {
+                        ItemScope::User
+                    };
+
+                    let item_location = ItemLocation {
+                        description: format!("Task Scheduler: {}", path),
+                        path: PathBuf::from(&full_path),
+                        requires_elevation: scope == ItemScope::System,
+                        read_only: false,
+                    };
+
+                    let mut item = StartupItem::new(
+                        name,
+                        status,
+                        ItemType::ScheduledTask,
+                        scope,
+                        item_location,
+                    );
+
+                    item.executable = executable.map(PathBuf::from);
+                    item.arguments = arguments;
+
+                    items.push(item);
+                }
+            }
+
+            // Recursively scan subfolders
+            if let Ok(subfolders) = folder.get_folder_collection() {
+                for subfolder in subfolders {
+                    if let Ok(subfolder_name) = subfolder.name() {
+                        let subfolder_path = if path == "\\" {
+                            format!("\\{}", subfolder_name)
+                        } else {
+                            format!("{}\\{}", path, subfolder_name)
+                        };
+                        // Ignore errors for inaccessible folders
+                        let _ = self.scan_task_folder(&subfolder, &subfolder_path, items);
+                    }
+                }
+            }
+
+            Ok(())
+        }
+
+        /// Scan Windows services for auto-start services
+        fn scan_services(&self, scope: ItemScope) -> Vec<StartupItem> {
+            // Only include in System scope
+            if !scope_matches(scope, ItemScope::System) {
+                return Vec::new();
+            }
+
+            let mut items = Vec::new();
+
+            // Read from registry - services are system-level
+            let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+            let services_key = match hklm.open_subkey(SERVICES_KEY) {
+                Ok(k) => k,
+                Err(_) => return items,
+            };
+
+            for subkey_name in services_key.enum_keys().filter_map(|r| r.ok()) {
+                let service_key = match services_key.open_subkey(&subkey_name) {
+                    Ok(k) => k,
+                    Err(_) => continue,
+                };
+
+                // Check start type (2 = auto-start, 3 = manual, 4 = disabled)
+                let start_type: u32 = match service_key.get_value("Start") {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+
+                // Only include auto-start (2) and auto-start delayed (2 with DelayedAutostart=1)
+                // Also include disabled services for completeness
+                let (is_auto_start, is_disabled) = match start_type {
+                    0 => (true, false),  // Boot
+                    1 => (true, false),  // System
+                    2 => (true, false),  // Automatic
+                    4 => (false, true),  // Disabled
+                    _ => continue,       // Manual (3) or unknown - skip
+                };
+
+                if !is_auto_start && !is_disabled {
+                    continue;
+                }
+
+                // Get service details
+                let display_name: String = service_key
+                    .get_value("DisplayName")
+                    .unwrap_or_else(|_| subkey_name.clone());
+                let image_path: String = service_key
+                    .get_value("ImagePath")
+                    .unwrap_or_default();
+
+                // Parse the image path
+                let (executable, arguments) = parse_windows_command_line(&image_path);
+
+                let item_location = ItemLocation {
+                    description: "Windows Service".to_string(),
+                    path: PathBuf::from(format!("{}\\{}", SERVICES_KEY, subkey_name)),
+                    requires_elevation: true,
+                    read_only: false,
+                };
+
+                let status = if is_disabled {
+                    ItemStatus::Disabled
+                } else {
+                    ItemStatus::Enabled
+                };
+
+                let start_type_str = match start_type {
+                    0 => "Boot",
+                    1 => "System",
+                    2 => "Automatic",
+                    3 => "Manual",
+                    4 => "Disabled",
+                    _ => "Unknown",
+                };
+
+                let mut item = StartupItem::new(
+                    subkey_name.clone(),
+                    status,
+                    ItemType::Service,
+                    ItemScope::System,
+                    item_location,
+                );
+
+                item.executable = executable.map(PathBuf::from);
+                item.arguments = arguments;
+                item.label = Some(display_name.clone());
+                item.details = Some(ItemDetails::Service(ServiceDetails {
+                    service_name: subkey_name,
+                    display_name: Some(display_name),
+                    start_type: start_type_str.to_string(),
+                    current_state: None, // Would require SC API to get
+                }));
+
+                items.push(item);
+            }
+
+            items
+        }
+
+        /// Find an item by name
+        fn find_item(&self, name: &str) -> Result<StartupItem> {
+            let items = self.list(ItemScope::All)?;
+
+            let matches: Vec<_> = items
+                .into_iter()
+                .filter(|item| {
+                    item.name.eq_ignore_ascii_case(name)
+                        || item.name.to_lowercase().contains(&name.to_lowercase())
+                })
+                .collect();
+
+            match matches.len() {
+                0 => Err(StartctlError::ItemNotFound {
+                    name: name.to_string(),
+                }),
+                1 => Ok(matches.into_iter().next().unwrap()),
+                _ => {
+                    // Check for exact match first
+                    for item in &matches {
+                        if item.name.eq_ignore_ascii_case(name) {
+                            return Ok(item.clone());
+                        }
+                    }
+                    Err(StartctlError::AmbiguousName {
+                        name: name.to_string(),
+                        matches: matches.iter().map(|i| i.name.clone()).collect(),
+                    })
+                }
+            }
+        }
+
+        /// Enable a registry run item
+        fn enable_registry_item(&self, item: &StartupItem) -> Result<()> {
+            let details = match &item.details {
+                Some(ItemDetails::Registry(d)) => d,
+                _ => {
+                    return Err(StartctlError::Other(
+                        "Invalid item details for registry item".to_string(),
+                    ))
+                }
+            };
+
+            // Check elevation
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("enable '{}'", item.name),
+                    "Run as Administrator to modify system startup items",
+                ));
+            }
+
+            let hkey = if details.hive == "HKCU" {
+                RegKey::predef(HKEY_CURRENT_USER)
+            } else {
+                RegKey::predef(HKEY_LOCAL_MACHINE)
+            };
+
+            // Move from disabled key back to enabled key
+            let disabled_path = format!("{}{}", details.key_path, DISABLED_SUFFIX);
+
+            // Read from disabled key
+            let disabled_key = hkey.open_subkey(&disabled_path).map_err(|e| {
+                StartctlError::Other(format!("Failed to open disabled key: {}", e))
+            })?;
+
+            let value: String = disabled_key
+                .get_value(&details.value_name)
+                .map_err(|e| StartctlError::Other(format!("Failed to read value: {}", e)))?;
+
+            // Write to enabled key
+            let enabled_key = hkey
+                .open_subkey_with_flags(&details.key_path, KEY_SET_VALUE)
+                .map_err(|e| StartctlError::Other(format!("Failed to open run key: {}", e)))?;
+
+            enabled_key
+                .set_value(&details.value_name, &value)
+                .map_err(|e| StartctlError::Other(format!("Failed to write value: {}", e)))?;
+
+            // Delete from disabled key
+            let disabled_key_write = hkey
+                .open_subkey_with_flags(&disabled_path, KEY_SET_VALUE)
+                .map_err(|e| StartctlError::Other(format!("Failed to open disabled key: {}", e)))?;
+
+            disabled_key_write
+                .delete_value(&details.value_name)
+                .map_err(|e| StartctlError::Other(format!("Failed to delete disabled value: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Disable a registry run item
+        fn disable_registry_item(&self, item: &StartupItem) -> Result<()> {
+            let details = match &item.details {
+                Some(ItemDetails::Registry(d)) => d,
+                _ => {
+                    return Err(StartctlError::Other(
+                        "Invalid item details for registry item".to_string(),
+                    ))
+                }
+            };
+
+            // Check elevation
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("disable '{}'", item.name),
+                    "Run as Administrator to modify system startup items",
+                ));
+            }
+
+            let hkey = if details.hive == "HKCU" {
+                RegKey::predef(HKEY_CURRENT_USER)
+            } else {
+                RegKey::predef(HKEY_LOCAL_MACHINE)
+            };
+
+            // Move to disabled key (create if needed)
+            let disabled_path = format!("{}{}", details.key_path, DISABLED_SUFFIX);
+
+            // Create disabled key if it doesn't exist
+            let (disabled_key, _) = hkey
+                .create_subkey(&disabled_path)
+                .map_err(|e| StartctlError::Other(format!("Failed to create disabled key: {}", e)))?;
+
+            // Copy value to disabled key
+            disabled_key
+                .set_value(&details.value_name, &details.value_data)
+                .map_err(|e| StartctlError::Other(format!("Failed to write disabled value: {}", e)))?;
+
+            // Delete from enabled key
+            let enabled_key = hkey
+                .open_subkey_with_flags(&details.key_path, KEY_SET_VALUE)
+                .map_err(|e| StartctlError::Other(format!("Failed to open run key: {}", e)))?;
+
+            enabled_key
+                .delete_value(&details.value_name)
+                .map_err(|e| StartctlError::Other(format!("Failed to delete value: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Enable a startup folder item
+        fn enable_startup_folder_item(&self, item: &StartupItem) -> Result<()> {
+            // Check elevation
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("enable '{}'", item.name),
+                    "Run as Administrator to modify system startup items",
+                ));
+            }
+
+            // Rename from .disabled extension
+            let current_path = &item.location.path;
+            let current_name = current_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+
+            if !current_name.ends_with(".disabled") {
+                return Err(StartctlError::AlreadyInState {
+                    name: item.name.clone(),
+                    state: "enabled".to_string(),
+                });
+            }
+
+            let new_name = current_name.trim_end_matches(".disabled");
+            let new_path = current_path.with_file_name(new_name);
+
+            fs::rename(current_path, &new_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    StartctlError::permission_denied(
+                        format!("enable '{}'", item.name),
+                        "Run as Administrator to modify system startup items",
+                    )
+                } else {
+                    StartctlError::io("renaming startup item", e)
+                }
+            })?;
+
+            Ok(())
+        }
+
+        /// Disable a startup folder item
+        fn disable_startup_folder_item(&self, item: &StartupItem) -> Result<()> {
+            // Check elevation
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("disable '{}'", item.name),
+                    "Run as Administrator to modify system startup items",
+                ));
+            }
+
+            // Rename to .disabled extension
+            let current_path = &item.location.path;
+            let current_name = current_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+
+            if current_name.ends_with(".disabled") {
+                return Err(StartctlError::AlreadyInState {
+                    name: item.name.clone(),
+                    state: "disabled".to_string(),
+                });
+            }
+
+            let new_name = format!("{}.disabled", current_name);
+            let new_path = current_path.with_file_name(new_name);
+
+            fs::rename(current_path, &new_path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    StartctlError::permission_denied(
+                        format!("disable '{}'", item.name),
+                        "Run as Administrator to modify system startup items",
+                    )
+                } else {
+                    StartctlError::io("renaming startup item", e)
+                }
+            })?;
+
+            Ok(())
+        }
+
+        /// Enable a scheduled task
+        fn enable_scheduled_task(&self, item: &StartupItem) -> Result<()> {
+            use planif::schedule::TaskScheduler;
+
+            // Check elevation for system tasks
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("enable '{}'", item.name),
+                    "Run as Administrator to modify system scheduled tasks",
+                ));
+            }
+
+            let ts = TaskScheduler::new()
+                .map_err(|e| StartctlError::Other(format!("Failed to connect to Task Scheduler: {}", e)))?;
+
+            // Get the task path from location
+            let task_path = item.location.path.to_string_lossy();
+
+            // Parse folder and task name from path
+            let (folder_path, task_name) = parse_task_path(&task_path);
+
+            let folder = ts.get_task_folder(&folder_path)
+                .map_err(|e| StartctlError::Other(format!("Failed to get task folder: {}", e)))?;
+
+            let task = folder.get_task(&task_name)
+                .map_err(|e| StartctlError::ItemNotFound { name: item.name.clone() })?;
+
+            task.enable()
+                .map_err(|e| StartctlError::Other(format!("Failed to enable task: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Disable a scheduled task
+        fn disable_scheduled_task(&self, item: &StartupItem) -> Result<()> {
+            use planif::schedule::TaskScheduler;
+
+            // Check elevation for system tasks
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("disable '{}'", item.name),
+                    "Run as Administrator to modify system scheduled tasks",
+                ));
+            }
+
+            let ts = TaskScheduler::new()
+                .map_err(|e| StartctlError::Other(format!("Failed to connect to Task Scheduler: {}", e)))?;
+
+            // Get the task path from location
+            let task_path = item.location.path.to_string_lossy();
+
+            // Parse folder and task name from path
+            let (folder_path, task_name) = parse_task_path(&task_path);
+
+            let folder = ts.get_task_folder(&folder_path)
+                .map_err(|e| StartctlError::Other(format!("Failed to get task folder: {}", e)))?;
+
+            let task = folder.get_task(&task_name)
+                .map_err(|e| StartctlError::ItemNotFound { name: item.name.clone() })?;
+
+            task.disable()
+                .map_err(|e| StartctlError::Other(format!("Failed to disable task: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Enable a Windows service
+        fn enable_service(&self, item: &StartupItem) -> Result<()> {
+            let details = match &item.details {
+                Some(ItemDetails::Service(d)) => d,
+                _ => {
+                    return Err(StartctlError::Other(
+                        "Invalid item details for service".to_string(),
+                    ))
+                }
+            };
+
+            if !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("enable service '{}'", item.name),
+                    "Run as Administrator to modify Windows services",
+                ));
+            }
+
+            // Use registry to set start type
+            let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+            let service_path = format!("{}\\{}", SERVICES_KEY, details.service_name);
+            let service_key = hklm
+                .open_subkey_with_flags(&service_path, KEY_SET_VALUE)
+                .map_err(|e| StartctlError::Other(format!("Failed to open service key: {}", e)))?;
+
+            // Set to Automatic (2)
+            service_key
+                .set_value("Start", &2u32)
+                .map_err(|e| StartctlError::Other(format!("Failed to set start type: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Disable a Windows service
+        fn disable_service(&self, item: &StartupItem) -> Result<()> {
+            let details = match &item.details {
+                Some(ItemDetails::Service(d)) => d,
+                _ => {
+                    return Err(StartctlError::Other(
+                        "Invalid item details for service".to_string(),
+                    ))
+                }
+            };
+
+            if !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("disable service '{}'", item.name),
+                    "Run as Administrator to modify Windows services",
+                ));
+            }
+
+            // Use registry to set start type
+            let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+            let service_path = format!("{}\\{}", SERVICES_KEY, details.service_name);
+            let service_key = hklm
+                .open_subkey_with_flags(&service_path, KEY_SET_VALUE)
+                .map_err(|e| StartctlError::Other(format!("Failed to open service key: {}", e)))?;
+
+            // Set to Disabled (4)
+            service_key
+                .set_value("Start", &4u32)
+                .map_err(|e| StartctlError::Other(format!("Failed to set start type: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Add a new registry run item
+        fn add_registry_item(
+            &self,
+            executable: &Path,
+            name: &str,
+            scope: ItemScope,
+        ) -> Result<()> {
+            // Validate executable
+            if !executable.exists() {
+                return Err(StartctlError::InvalidExecutable {
+                    path: executable.to_path_buf(),
+                    reason: "File does not exist".to_string(),
+                });
+            }
+
+            // Determine which hive to use
+            let (hkey, requires_elevation) = match scope {
+                ItemScope::User => (RegKey::predef(HKEY_CURRENT_USER), false),
+                ItemScope::System | ItemScope::All => (RegKey::predef(HKEY_LOCAL_MACHINE), true),
+            };
+
+            if requires_elevation && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("add '{}' to system startup", name),
+                    "Run as Administrator to add system startup items",
+                ));
+            }
+
+            // Open the Run key
+            let run_key = hkey
+                .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+                .map_err(|e| StartctlError::Other(format!("Failed to open Run key: {}", e)))?;
+
+            // Format the value - quote path if it contains spaces
+            let exe_str = executable.to_string_lossy();
+            let value = if exe_str.contains(' ') {
+                format!("\"{}\"", exe_str)
+            } else {
+                exe_str.to_string()
+            };
+
+            // Set the value
+            run_key
+                .set_value(name, &value)
+                .map_err(|e| StartctlError::Other(format!("Failed to set registry value: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Remove an item completely
+        fn remove_item(&self, item: &StartupItem) -> Result<()> {
+            match &item.item_type {
+                ItemType::RegistryRun => self.remove_registry_item(item),
+                ItemType::StartupFolder => self.remove_startup_folder_item(item),
+                ItemType::ScheduledTask => Err(StartctlError::Other(
+                    "Removing scheduled tasks is not supported. Use Task Scheduler.".to_string(),
+                )),
+                ItemType::Service => Err(StartctlError::Other(
+                    "Removing services is not supported. Use sc.exe or services.msc.".to_string(),
+                )),
+                _ => Err(StartctlError::Other(format!(
+                    "Unknown item type: {}",
+                    item.item_type
+                ))),
+            }
+        }
+
+        /// Remove a registry item
+        fn remove_registry_item(&self, item: &StartupItem) -> Result<()> {
+            let details = match &item.details {
+                Some(ItemDetails::Registry(d)) => d,
+                _ => {
+                    return Err(StartctlError::Other(
+                        "Invalid item details for registry item".to_string(),
+                    ))
+                }
+            };
+
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("remove '{}'", item.name),
+                    "Run as Administrator to remove system startup items",
+                ));
+            }
+
+            let hkey = if details.hive == "HKCU" {
+                RegKey::predef(HKEY_CURRENT_USER)
+            } else {
+                RegKey::predef(HKEY_LOCAL_MACHINE)
+            };
+
+            // Determine which key to delete from
+            let key_path = if item.status == ItemStatus::Disabled {
+                format!("{}{}", details.key_path, DISABLED_SUFFIX)
+            } else {
+                details.key_path.clone()
+            };
+
+            let run_key = hkey
+                .open_subkey_with_flags(&key_path, KEY_SET_VALUE)
+                .map_err(|e| StartctlError::Other(format!("Failed to open run key: {}", e)))?;
+
+            run_key
+                .delete_value(&details.value_name)
+                .map_err(|e| StartctlError::Other(format!("Failed to delete value: {}", e)))?;
+
+            Ok(())
+        }
+
+        /// Remove a startup folder item
+        fn remove_startup_folder_item(&self, item: &StartupItem) -> Result<()> {
+            if item.requires_elevation() && !self.is_elevated {
+                return Err(StartctlError::permission_denied(
+                    format!("remove '{}'", item.name),
+                    "Run as Administrator to remove system startup items",
+                ));
+            }
+
+            fs::remove_file(&item.location.path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    StartctlError::permission_denied(
+                        format!("remove '{}'", item.name),
+                        "Run as Administrator to remove system startup items",
+                    )
+                } else if e.kind() == std::io::ErrorKind::NotFound {
+                    StartctlError::ItemNotFound {
+                        name: item.name.clone(),
+                    }
+                } else {
+                    StartctlError::io("removing startup item", e)
+                }
+            })?;
+
+            Ok(())
+        }
+    }
+
+    impl Default for WindowsManager {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl StartupManager for WindowsManager {
+        fn list(&self, scope: ItemScope) -> Result<Vec<StartupItem>> {
+            let mut items = Vec::new();
+
+            // Scan all sources
+            items.extend(self.scan_registry(scope));
+            items.extend(self.scan_startup_folders(scope));
+            items.extend(self.scan_scheduled_tasks(scope));
+            items.extend(self.scan_services(scope));
+
+            // Sort by name
+            items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+
+            // Update cache
+            let mut cache = self.item_cache.borrow_mut();
+            cache.clear();
+            for item in &items {
+                cache.insert(item.name.clone(), item.clone());
+            }
+
+            Ok(items)
+        }
+
+        fn enable(&self, name: &str) -> Result<()> {
+            let item = self.find_item(name)?;
+
+            if item.status == ItemStatus::Enabled {
+                return Err(StartctlError::AlreadyInState {
+                    name: item.name,
+                    state: "enabled".to_string(),
+                });
+            }
+
+            match &item.item_type {
+                ItemType::RegistryRun => self.enable_registry_item(&item),
+                ItemType::StartupFolder => self.enable_startup_folder_item(&item),
+                ItemType::ScheduledTask => self.enable_scheduled_task(&item),
+                ItemType::Service => self.enable_service(&item),
+                _ => Err(StartctlError::Other(format!(
+                    "Unknown item type: {}",
+                    item.item_type
+                ))),
+            }
+        }
+
+        fn disable(&self, name: &str) -> Result<()> {
+            let item = self.find_item(name)?;
+
+            if item.status == ItemStatus::Disabled {
+                return Err(StartctlError::AlreadyInState {
+                    name: item.name,
+                    state: "disabled".to_string(),
+                });
+            }
+
+            match &item.item_type {
+                ItemType::RegistryRun => self.disable_registry_item(&item),
+                ItemType::StartupFolder => self.disable_startup_folder_item(&item),
+                ItemType::ScheduledTask => self.disable_scheduled_task(&item),
+                ItemType::Service => self.disable_service(&item),
+                _ => Err(StartctlError::Other(format!(
+                    "Unknown item type: {}",
+                    item.item_type
+                ))),
+            }
+        }
+
+        fn status(&self, name: &str) -> Result<ItemStatus> {
+            let item = self.find_item(name)?;
+            Ok(item.status)
+        }
+
+        fn info(&self, name: &str) -> Result<StartupItem> {
+            self.find_item(name)
+        }
+
+        fn add(&self, executable: &Path, name: &str, scope: ItemScope) -> Result<()> {
+            // Validate name
+            if name.is_empty() {
+                return Err(StartctlError::InvalidName {
+                    name: name.to_string(),
+                    reason: "Name cannot be empty".to_string(),
+                });
+            }
+
+            // Check if item already exists
+            if self.find_item(name).is_ok() {
+                return Err(StartctlError::Other(format!(
+                    "A startup item named '{}' already exists",
+                    name
+                )));
+            }
+
+            // Add to registry (most common method)
+            self.add_registry_item(executable, name, scope)
+        }
+
+        fn remove(&self, name: &str) -> Result<()> {
+            let item = self.find_item(name)?;
+            self.remove_item(&item)
+        }
+
+        fn can_modify_system(&self) -> bool {
+            self.is_elevated
+        }
+
+        fn platform_name(&self) -> &'static str {
+            "Windows"
+        }
+    }
+
+    // ========================================================================
+    // Helper functions
+    // ========================================================================
+
+    /// Check if the current process is running with elevated privileges
+    fn is_elevated() -> bool {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return false;
+            }
+
+            let mut elevation = TOKEN_ELEVATION::default();
+            let mut size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+
+            if GetTokenInformation(
+                token,
+                TokenElevation,
+                Some(&mut elevation as *mut _ as *mut _),
+                size,
+                &mut size,
+            )
+            .is_err()
+            {
+                return false;
+            }
+
+            elevation.TokenIsElevated != 0
+        }
+    }
+
+    /// Check if a scope matches the filter
+    fn scope_matches(filter: ItemScope, item_scope: ItemScope) -> bool {
+        match filter {
+            ItemScope::All => true,
+            ItemScope::User => item_scope == ItemScope::User,
+            ItemScope::System => item_scope == ItemScope::System,
+        }
+    }
+
+    /// Extract a string from a registry value
+    fn extract_reg_string(value: &winreg::RegValue) -> Option<String> {
+        match value.vtype {
+            REG_SZ | REG_EXPAND_SZ => {
+                // Windows strings are typically stored as UTF-16LE with null terminator
+                // The winreg crate may return them as bytes
+                let bytes = &value.bytes;
+                if bytes.len() >= 2 {
+                    // Try to decode as UTF-16LE
+                    let u16_vec: Vec<u16> = bytes
+                        .chunks_exact(2)
+                        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                        .collect();
+                    // Remove null terminators
+                    let trimmed: Vec<u16> = u16_vec.into_iter().take_while(|&c| c != 0).collect();
+                    Some(String::from_utf16_lossy(&trimmed))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Parse a Windows command line into executable and arguments
+    ///
+    /// Handles quoted paths like:
+    /// - `"C:\Program Files\App.exe" --silent`
+    /// - `C:\App.exe /arg1 /arg2`
+    /// - `"C:\Path With Spaces\App.exe"`
+    fn parse_windows_command_line(cmd: &str) -> (Option<String>, Option<Vec<String>>) {
+        let cmd = cmd.trim();
+        if cmd.is_empty() {
+            return (None, None);
+        }
+
+        // Use shell_words to properly parse Windows-style command lines
+        // But first handle the Windows-specific quoting
+        let parts: Vec<String> = if cmd.starts_with('"') {
+            // Find matching close quote
+            if let Some(close_pos) = cmd[1..].find('"') {
+                let exe = cmd[1..=close_pos].to_string();
+                let rest = cmd[close_pos + 2..].trim();
+                let mut parts = vec![exe];
+                if !rest.is_empty() {
+                    // Parse remaining arguments
+                    parts.extend(
+                        shell_words::split(rest)
+                            .unwrap_or_else(|_| rest.split_whitespace().map(String::from).collect()),
+                    );
+                }
+                parts
+            } else {
+                // No closing quote, treat whole thing as executable
+                vec![cmd.to_string()]
+            }
+        } else {
+            // No quotes, split on whitespace but be careful with paths
+            // First check if the first word looks like a path without spaces
+            let parts: Vec<&str> = cmd.splitn(2, char::is_whitespace).collect();
+            if parts.len() == 1 {
+                vec![cmd.to_string()]
+            } else {
+                let exe = parts[0].to_string();
+                let rest = parts[1].trim();
+                let mut result = vec![exe];
+                if !rest.is_empty() {
+                    result.extend(
+                        shell_words::split(rest)
+                            .unwrap_or_else(|_| rest.split_whitespace().map(String::from).collect()),
+                    );
+                }
+                result
+            }
+        };
+
+        if parts.is_empty() {
+            return (None, None);
+        }
+
+        let exe = Some(parts[0].clone());
+        let args = if parts.len() > 1 {
+            Some(parts[1..].to_vec())
+        } else {
+            None
+        };
+
+        (exe, args)
+    }
+
+    /// Parse a task scheduler path into folder and task name
+    fn parse_task_path(path: &str) -> (String, String) {
+        let path = path.trim_start_matches('\\');
+        if let Some(last_sep) = path.rfind('\\') {
+            let folder = format!("\\{}", &path[..last_sep]);
+            let name = path[last_sep + 1..].to_string();
+            (folder, name)
+        } else {
+            ("\\".to_string(), path.to_string())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use windows_impl::WindowsManager;
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_windows_manager_creation() {
+        let manager = WindowsManager::new();
+        assert_eq!(manager.platform_name(), "Windows");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn test_stub_returns_unsupported() {
+        let manager = WindowsManager::new();
+        let result = manager.list(ItemScope::All);
+        assert!(result.is_err());
+        if let Err(StartctlError::UnsupportedPlatform { .. }) = result {
+            // Expected
+        } else {
+            panic!("Expected UnsupportedPlatform error");
+        }
+    }
+
+    #[cfg(windows)]
+    mod windows_tests {
+        use super::*;
+
+        #[test]
+        fn test_parse_quoted_path() {
+            let (exe, args) =
+                windows_impl::parse_windows_command_line("\"C:\\Program Files\\App.exe\" --silent");
+            assert_eq!(exe, Some("C:\\Program Files\\App.exe".to_string()));
+            assert_eq!(args, Some(vec!["--silent".to_string()]));
+        }
+
+        #[test]
+        fn test_parse_unquoted_path() {
+            let (exe, args) =
+                windows_impl::parse_windows_command_line("C:\\App.exe /arg1 /arg2");
+            assert_eq!(exe, Some("C:\\App.exe".to_string()));
+            assert_eq!(args, Some(vec!["/arg1".to_string(), "/arg2".to_string()]));
+        }
+
+        #[test]
+        fn test_parse_path_only() {
+            let (exe, args) =
+                windows_impl::parse_windows_command_line("\"C:\\My App\\app.exe\"");
+            assert_eq!(exe, Some("C:\\My App\\app.exe".to_string()));
+            assert_eq!(args, None);
+        }
+
+        #[test]
+        fn test_scope_matches() {
+            assert!(windows_impl::scope_matches(ItemScope::All, ItemScope::User));
+            assert!(windows_impl::scope_matches(ItemScope::All, ItemScope::System));
+            assert!(windows_impl::scope_matches(ItemScope::User, ItemScope::User));
+            assert!(!windows_impl::scope_matches(ItemScope::User, ItemScope::System));
+        }
+
+        #[test]
+        fn test_list_does_not_panic() {
+            let manager = WindowsManager::new();
+            // This should not panic, though results depend on system state
+            let _ = manager.list(ItemScope::User);
+        }
+    }
+}

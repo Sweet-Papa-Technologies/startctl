@@ -1,0 +1,86 @@
+//! Startup manager trait and factory
+//!
+//! This module defines the common trait that all platform-specific
+//! startup managers must implement.
+
+use crate::error::Result;
+use crate::types::{ItemScope, ItemStatus, StartupItem};
+
+/// Common interface for managing startup items across platforms
+pub trait StartupManager {
+    /// List all startup items matching the given scope
+    fn list(&self, scope: ItemScope) -> Result<Vec<StartupItem>>;
+
+    /// Enable a startup item by name
+    fn enable(&self, name: &str) -> Result<()>;
+
+    /// Disable a startup item by name (without deleting)
+    fn disable(&self, name: &str) -> Result<()>;
+
+    /// Get the current status of a startup item
+    fn status(&self, name: &str) -> Result<ItemStatus>;
+
+    /// Get detailed information about a startup item
+    fn info(&self, name: &str) -> Result<StartupItem>;
+
+    /// Add a new startup item
+    fn add(&self, executable: &std::path::Path, name: &str, scope: ItemScope) -> Result<()>;
+
+    /// Remove a startup item completely
+    fn remove(&self, name: &str) -> Result<()>;
+
+    /// Find items matching a search pattern
+    fn find(&self, pattern: &str, scope: ItemScope) -> Result<Vec<StartupItem>> {
+        let items = self.list(scope)?;
+        let pattern_lower = pattern.to_lowercase();
+
+        Ok(items
+            .into_iter()
+            .filter(|item| {
+                item.name.to_lowercase().contains(&pattern_lower)
+                    || item
+                        .label
+                        .as_ref()
+                        .is_some_and(|l| l.to_lowercase().contains(&pattern_lower))
+            })
+            .collect())
+    }
+
+    /// Check if we have permission to modify system items
+    fn can_modify_system(&self) -> bool;
+
+    /// Get platform name
+    fn platform_name(&self) -> &'static str;
+}
+
+/// Create the appropriate startup manager for the current platform
+pub fn create_manager() -> Box<dyn StartupManager> {
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(crate::platform::macos::MacOSManager::new())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Box::new(crate::platform::windows::WindowsManager::new())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        compile_error!("startctl only supports macOS and Windows");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_create_manager() {
+        let manager = create_manager();
+        #[cfg(target_os = "macos")]
+        assert_eq!(manager.platform_name(), "macOS");
+        #[cfg(target_os = "windows")]
+        assert_eq!(manager.platform_name(), "Windows");
+    }
+}

@@ -1,0 +1,64 @@
+[package]
+name = "startctl"
+version = "0.1.0"
+edition = "2021"
+authors = ["startctl contributors"]
+description = "A cross-platform CLI for managing auto-start programs"
+license = "Apache-2.0"
+repository = "https://github.com/example/startctl"
+keywords = ["startup", "launchd", "autostart", "cli", "system"]
+categories = ["command-line-utilities", "os"]
+readme = "README.md"
+
+[dependencies]
+# CLI framework
+clap = { version = "4.5", features = ["derive", "env", "string"] }
+
+# Error handling
+anyhow = "1.0"
+thiserror = "2.0"
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Output formatting
+comfy-table = "7"
+console = "0.15"
+
+# Path handling
+directories = "5"
+
+# macOS-specific dependencies
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1"
+libc = "0.2"
+
+# Windows-specific dependencies
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+windows-service = "0.8"
+planif = "1.0"  # Task Scheduler 2.0 COM interfaces
+shell-words = "1.1"  # Command line parsing for Windows
+
+[dev-dependencies]
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true
+panic = "abort"
+codegen-units = 1
+
+[[bin]]
+name = "startctl"
+path = "src/main.rs"
