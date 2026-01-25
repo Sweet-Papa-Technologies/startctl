@@ -619,8 +619,7 @@ mod windows_impl {
             unsafe {
                 // Get tasks in this folder (0 = exclude hidden, 1 = include hidden)
                 if let Ok(tasks) = folder.GetTasks(0) {
-                    let mut count = 0i32;
-                    let _ = tasks.Count(&mut count);
+                    let count = tasks.Count().unwrap_or(0);
                     for i in 1..=count {
                         if let Ok(task) = tasks.get_Item(&windows::core::VARIANT::from(i)) {
                             // Get task name
@@ -678,7 +677,7 @@ mod windows_impl {
                             };
 
                             // Get executable from actions
-                            let (executable, arguments) = if let Ok(actions) = definition.Actions() {
+                            let (executable, arguments): (Option<String>, Option<Vec<String>>) = if let Ok(actions) = definition.Actions() {
                                 let mut action_count = 0i32;
                                 let _ = actions.Count(&mut action_count);
                                 if action_count > 0 {
@@ -688,17 +687,20 @@ mod windows_impl {
                                         if action_type_ok && action_type == TASK_ACTION_EXEC {
                                             // Cast to IExecAction
                                             if let Ok(exec_action) = action.cast::<windows::Win32::System::TaskScheduler::IExecAction>() {
-                                                let exe = exec_action.Path()
-                                                    .ok()
-                                                    .map(|s| s.to_string());
-                                                let args = exec_action.Arguments()
-                                                    .ok()
-                                                    .filter(|s| !s.is_empty())
-                                                    .map(|s| {
-                                                        let arg_str = s.to_string();
-                                                        shell_words::split(&arg_str)
-                                                            .unwrap_or_else(|_| vec![arg_str])
-                                                        });
+                                                let mut path_bstr = windows::core::BSTR::default();
+                                                let exe = if exec_action.Path(&mut path_bstr).is_ok() && !path_bstr.is_empty() {
+                                                    Some(path_bstr.to_string())
+                                                } else {
+                                                    None
+                                                };
+                                                let mut args_bstr = windows::core::BSTR::default();
+                                                let args = if exec_action.Arguments(&mut args_bstr).is_ok() && !args_bstr.is_empty() {
+                                                    let arg_str = args_bstr.to_string();
+                                                    Some(shell_words::split(&arg_str)
+                                                        .unwrap_or_else(|_| vec![arg_str]))
+                                                } else {
+                                                    None
+                                                };
                                                 (exe, args)
                                             } else {
                                                 (None, None)
@@ -748,8 +750,7 @@ mod windows_impl {
 
                 // Recursively scan subfolders
                 if let Ok(subfolders) = folder.GetFolders(0) {
-                    let mut count = 0i32;
-                    let _ = subfolders.Count(&mut count);
+                    let count = subfolders.Count().unwrap_or(0);
                     for i in 1..=count {
                         if let Ok(subfolder) = subfolders.get_Item(&windows::core::VARIANT::from(i)) {
                             let subfolder_name = subfolder.Name()
