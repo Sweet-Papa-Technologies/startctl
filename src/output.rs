@@ -132,7 +132,7 @@ impl OutputFormatter {
         }
 
         // Location
-        output.push_str(&format!("\nLocation\n"));
+        output.push_str("\nLocation\n");
         output.push_str(&format!("  Path:     {}\n", item.location.path.display()));
         output.push_str(&format!("  Type:     {}\n", item.location.description));
 
@@ -156,7 +156,7 @@ impl OutputFormatter {
 
         // Platform-specific details
         if let Some(details) = &item.details {
-            output.push_str(&format!("\nDetails\n"));
+            output.push_str("\nDetails\n");
             match details {
                 crate::types::ItemDetails::Launchd(launchd) => {
                     if let Some(run_at_load) = launchd.run_at_load {

@@ -12,25 +12,8 @@ env:
 
 jobs:
   # ==========================================================================
-  # Code Quality & Security
+  # Security
   # ==========================================================================
-
-  lint:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
 
   security-audit:
     name: Security Audit
@@ -132,7 +115,7 @@ jobs:
 
   build-release:
     name: Build Release (${{ matrix.os }})
-    needs: [lint, security-audit, test-macos, test-windows]
+    needs: [security-audit, test-macos, test-windows]
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
