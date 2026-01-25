@@ -542,8 +542,6 @@ mod windows_impl {
             };
             use windows::Win32::System::TaskScheduler::{
                 ITaskService, TaskScheduler,
-                TASK_STATE_DISABLED, TASK_STATE_READY, TASK_STATE_RUNNING,
-                TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_TRIGGER_SESSION_STATE_CHANGE,
             };
 
             let mut items = Vec::new();
@@ -570,10 +568,10 @@ mod windows_impl {
 
                 // Connect to local task scheduler
                 if let Err(e) = task_service.Connect(
-                    windows::core::VARIANT::default(),
-                    windows::core::VARIANT::default(),
-                    windows::core::VARIANT::default(),
-                    windows::core::VARIANT::default(),
+                    &windows::core::VARIANT::default(),
+                    &windows::core::VARIANT::default(),
+                    &windows::core::VARIANT::default(),
+                    &windows::core::VARIANT::default(),
                 ) {
                     CoUninitialize();
                     return Err(StartctlError::Other(format!(
@@ -611,19 +609,20 @@ mod windows_impl {
             path: &str,
             items: &mut Vec<StartupItem>,
         ) {
-            use windows::core::BSTR;
+            use windows::core::Interface;
             use windows::Win32::System::TaskScheduler::{
                 TASK_STATE_DISABLED, TASK_STATE_READY, TASK_STATE_RUNNING,
                 TASK_TRIGGER_BOOT, TASK_TRIGGER_LOGON, TASK_TRIGGER_SESSION_STATE_CHANGE,
-                TASK_ACTION_EXEC,
+                TASK_ACTION_EXEC, TASK_TRIGGER_TYPE2, TASK_ACTION_TYPE,
             };
 
             unsafe {
                 // Get tasks in this folder (0 = exclude hidden, 1 = include hidden)
                 if let Ok(tasks) = folder.GetTasks(0) {
-                    let count = tasks.Count().unwrap_or(0);
+                    let mut count = 0i32;
+                    let _ = tasks.Count(&mut count);
                     for i in 1..=count {
-                        if let Ok(task) = tasks.get_Item(windows::core::VARIANT::from(i)) {
+                        if let Ok(task) = tasks.get_Item(&windows::core::VARIANT::from(i)) {
                             // Get task name
                             let name = task.Name()
                                 .map(|s| s.to_string())
@@ -643,11 +642,13 @@ mod windows_impl {
 
                             // Check if task has startup triggers (boot, logon, session state)
                             let has_startup_trigger = if let Ok(triggers) = definition.Triggers() {
-                                let trigger_count = triggers.Count().unwrap_or(0);
+                                let mut trigger_count = 0i32;
+                                let _ = triggers.Count(&mut trigger_count);
                                 let mut found = false;
                                 for j in 1..=trigger_count {
                                     if let Ok(trigger) = triggers.get_Item(j) {
-                                        if let Ok(trigger_type) = trigger.Type() {
+                                        let mut trigger_type = TASK_TRIGGER_TYPE2::default();
+                                        if trigger.Type(&mut trigger_type).is_ok() {
                                             if trigger_type == TASK_TRIGGER_BOOT
                                                 || trigger_type == TASK_TRIGGER_LOGON
                                                 || trigger_type == TASK_TRIGGER_SESSION_STATE_CHANGE
@@ -678,28 +679,27 @@ mod windows_impl {
 
                             // Get executable from actions
                             let (executable, arguments) = if let Ok(actions) = definition.Actions() {
-                                let action_count = actions.Count().unwrap_or(0);
+                                let mut action_count = 0i32;
+                                let _ = actions.Count(&mut action_count);
                                 if action_count > 0 {
                                     if let Ok(action) = actions.get_Item(1) {
-                                        if let Ok(action_type) = action.Type() {
-                                            if action_type == TASK_ACTION_EXEC {
-                                                // Cast to IExecAction
-                                                if let Ok(exec_action) = action.cast::<windows::Win32::System::TaskScheduler::IExecAction>() {
-                                                    let exe = exec_action.Path()
-                                                        .ok()
-                                                        .map(|s| s.to_string());
-                                                    let args = exec_action.Arguments()
-                                                        .ok()
-                                                        .filter(|s| !s.is_empty())
-                                                        .map(|s| {
-                                                            let arg_str = s.to_string();
-                                                            shell_words::split(&arg_str)
-                                                                .unwrap_or_else(|_| vec![arg_str])
+                                        let mut action_type = TASK_ACTION_TYPE::default();
+                                        let action_type_ok = action.Type(&mut action_type).is_ok();
+                                        if action_type_ok && action_type == TASK_ACTION_EXEC {
+                                            // Cast to IExecAction
+                                            if let Ok(exec_action) = action.cast::<windows::Win32::System::TaskScheduler::IExecAction>() {
+                                                let exe = exec_action.Path()
+                                                    .ok()
+                                                    .map(|s| s.to_string());
+                                                let args = exec_action.Arguments()
+                                                    .ok()
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(|s| {
+                                                        let arg_str = s.to_string();
+                                                        shell_words::split(&arg_str)
+                                                            .unwrap_or_else(|_| vec![arg_str])
                                                         });
-                                                    (exe, args)
-                                                } else {
-                                                    (None, None)
-                                                }
+                                                (exe, args)
                                             } else {
                                                 (None, None)
                                             }
@@ -748,9 +748,10 @@ mod windows_impl {
 
                 // Recursively scan subfolders
                 if let Ok(subfolders) = folder.GetFolders(0) {
-                    let count = subfolders.Count().unwrap_or(0);
+                    let mut count = 0i32;
+                    let _ = subfolders.Count(&mut count);
                     for i in 1..=count {
-                        if let Ok(subfolder) = subfolders.get_Item(windows::core::VARIANT::from(i)) {
+                        if let Ok(subfolder) = subfolders.get_Item(&windows::core::VARIANT::from(i)) {
                             let subfolder_name = subfolder.Name()
                                 .map(|s| s.to_string())
                                 .unwrap_or_default();
@@ -1140,10 +1141,10 @@ mod windows_impl {
 
                     // Connect to local task scheduler
                     task_service.Connect(
-                        windows::core::VARIANT::default(),
-                        windows::core::VARIANT::default(),
-                        windows::core::VARIANT::default(),
-                        windows::core::VARIANT::default(),
+                        &windows::core::VARIANT::default(),
+                        &windows::core::VARIANT::default(),
+                        &windows::core::VARIANT::default(),
+                        &windows::core::VARIANT::default(),
                     )
                     .map_err(|e| StartctlError::Other(format!(
                         "Failed to connect to Task Scheduler: {}",
