@@ -614,81 +614,76 @@ mod windows_impl {
                 // Initialize COM
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-                if debug {
-                    eprintln!("DEBUG:   Creating TaskScheduler instance...");
-                }
-                // Create TaskScheduler instance
-                let task_service: ITaskService = match CoCreateInstance(
-                    &TaskScheduler,
-                    None,
-                    CLSCTX_INPROC_SERVER,
-                ) {
-                    Ok(ts) => ts,
-                    Err(e) => {
-                        CoUninitialize();
-                        return Err(StartctlError::Other(format!(
-                            "Failed to create TaskScheduler: {}",
-                            e
-                        )));
+                // Use a nested scope to ensure all COM objects are dropped before CoUninitialize
+                let scan_result: Result<()> = (|| {
+                    if debug {
+                        eprintln!("DEBUG:   Creating TaskScheduler instance...");
                     }
-                };
+                    // Create TaskScheduler instance
+                    let task_service: ITaskService = CoCreateInstance(
+                        &TaskScheduler,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    ).map_err(|e| StartctlError::Other(format!(
+                        "Failed to create TaskScheduler: {}", e
+                    )))?;
 
-                if debug {
-                    eprintln!("DEBUG:   Connecting to Task Scheduler...");
-                }
-                // Connect to local task scheduler
-                if let Err(e) = task_service.Connect(
-                    &windows::core::VARIANT::default(),
-                    &windows::core::VARIANT::default(),
-                    &windows::core::VARIANT::default(),
-                    &windows::core::VARIANT::default(),
-                ) {
-                    CoUninitialize();
-                    return Err(StartctlError::Other(format!(
-                        "Failed to connect to Task Scheduler: {}",
-                        e
-                    )));
-                }
-
-                if debug {
-                    eprintln!("DEBUG:   Getting root folder...");
-                }
-                // Get root folder
-                let root_path = BSTR::from("\\");
-                let root_folder = match task_service.GetFolder(&root_path) {
-                    Ok(folder) => folder,
-                    Err(e) => {
-                        CoUninitialize();
-                        return Err(StartctlError::Other(format!(
-                            "Failed to get root folder: {}",
-                            e
-                        )));
+                    if debug {
+                        eprintln!("DEBUG:   Connecting to Task Scheduler...");
                     }
-                };
+                    // Connect to local task scheduler
+                    task_service.Connect(
+                        &windows::core::VARIANT::default(),
+                        &windows::core::VARIANT::default(),
+                        &windows::core::VARIANT::default(),
+                        &windows::core::VARIANT::default(),
+                    ).map_err(|e| StartctlError::Other(format!(
+                        "Failed to connect to Task Scheduler: {}", e
+                    )))?;
+
+                    if debug {
+                        eprintln!("DEBUG:   Getting root folder...");
+                    }
+                    // Get root folder
+                    let root_path = BSTR::from("\\");
+                    let root_folder = task_service.GetFolder(&root_path)
+                        .map_err(|e| StartctlError::Other(format!(
+                            "Failed to get root folder: {}", e
+                        )))?;
+
+                    if debug {
+                        eprintln!("DEBUG:   Scanning task folders recursively...");
+                    }
+                    // Recursively scan folders
+                    self.scan_task_folder_com(&root_folder, "\\", &mut items);
+
+                    if debug {
+                        eprintln!("DEBUG:   Done scanning, found {} startup tasks", items.len());
+                        let _ = std::io::Write::flush(&mut std::io::stderr());
+                    }
+
+                    Ok(())
+                    // COM objects (task_service, root_folder) are dropped here
+                })();
 
                 if debug {
-                    eprintln!("DEBUG:   Scanning task folders recursively...");
-                }
-                // Recursively scan folders
-                self.scan_task_folder_com(&root_folder, "\\", &mut items);
-
-                if debug {
-                    eprintln!("DEBUG:   Done scanning, found {} startup tasks", items.len());
-                    let _ = std::io::Write::flush(&mut std::io::stderr());
-                    eprintln!("DEBUG:   Calling CoUninitialize...");
+                    eprintln!("DEBUG:   COM objects dropped, calling CoUninitialize...");
                     let _ = std::io::Write::flush(&mut std::io::stderr());
                 }
 
                 CoUninitialize();
 
                 if debug {
-                    eprintln!("DEBUG:   CoUninitialize completed, returning from enumerate_startup_tasks");
+                    eprintln!("DEBUG:   CoUninitialize completed");
                     let _ = std::io::Write::flush(&mut std::io::stderr());
                 }
+
+                // Propagate any error from the scan
+                scan_result?;
             }
 
             if debug {
-                eprintln!("DEBUG:   About to return Ok(items) with {} items", items.len());
+                eprintln!("DEBUG:   Returning {} startup tasks", items.len());
                 let _ = std::io::Write::flush(&mut std::io::stderr());
             }
             Ok(items)
