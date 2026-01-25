@@ -9,7 +9,8 @@
       "Bash(./target/release/startctl:*)",
       "WebSearch",
       "WebFetch(domain:docs.rs)",
-      "WebFetch(domain:microsoft.github.io)"
+      "WebFetch(domain:microsoft.github.io)",
+      "Bash(wc:*)"
     ]
   }
 }
