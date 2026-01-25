@@ -10,7 +10,9 @@
       "WebSearch",
       "WebFetch(domain:docs.rs)",
       "WebFetch(domain:microsoft.github.io)",
-      "Bash(wc:*)"
+      "Bash(wc:*)",
+      "Bash(cargo check:*)",
+      "Bash(cargo --version:*)"
     ]
   }
 }

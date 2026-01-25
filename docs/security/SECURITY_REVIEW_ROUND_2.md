@@ -2,7 +2,7 @@
 
 **Review Date:** 2026-01-25
 **Reviewer:** Security Audit
-**Version:** 0.1.0
+**Version:** 0.1.1
 **Scope:** Full application security review for normal user and admin/root/service execution contexts
 
 ---
@@ -470,6 +470,7 @@ src/platform/windows.rs:1860 lines
 |----------|---------|-----------------|
 | `STARTCTL_DEBUG` | Enable verbose logging | Exposes internal paths to stderr |
 | `STARTCTL_NO_TASKS` | Skip Task Scheduler scan | Workaround for COM issues |
+| `STARTCTL_AUDIT` | Enable audit logging | Logs operations to stderr or file |
 | `NO_COLOR` | Disable color output | None |
 | `SUDO_UID` | Original user when sudo | Used to preserve user context |
 | `SUDO_USER` | Original username when sudo | Used to locate home directory |
@@ -479,3 +480,4 @@ src/platform/windows.rs:1860 lines
 | Date | Version | Changes |
 |------|---------|---------|
 | 2026-01-25 | Round 2 | Full security review, verified VULN-001/002/003 fixes |
+| 2026-01-25 | Round 2.1 | Implemented recommendations: Windows name validation, audit logging, CI/CD |

@@ -8,6 +8,7 @@ use console::style;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use startctl::audit;
 use startctl::cli::{Cli, ColorChoice, Commands};
 use startctl::error::StartctlError;
 use startctl::manager::create_manager;
@@ -86,22 +87,32 @@ fn run() -> Result<()> {
         }
 
         Commands::Enable { name } => {
-            manager
-                .enable(&name)
-                .with_context(|| format!("Failed to enable '{}'", name))?;
-
-            println!("{}", formatter.format_success(&format!("Enabled '{}'", name)));
+            match manager.enable(&name) {
+                Ok(()) => {
+                    audit::log_success("enable", &name);
+                    println!("{}", formatter.format_success(&format!("Enabled '{}'", name)));
+                }
+                Err(e) => {
+                    audit::log_failure("enable", &name, &e.to_string());
+                    return Err(e).with_context(|| format!("Failed to enable '{}'", name));
+                }
+            }
         }
 
         Commands::Disable { name } => {
-            manager
-                .disable(&name)
-                .with_context(|| format!("Failed to disable '{}'", name))?;
-
-            println!(
-                "{}",
-                formatter.format_success(&format!("Disabled '{}'", name))
-            );
+            match manager.disable(&name) {
+                Ok(()) => {
+                    audit::log_success("disable", &name);
+                    println!(
+                        "{}",
+                        formatter.format_success(&format!("Disabled '{}'", name))
+                    );
+                }
+                Err(e) => {
+                    audit::log_failure("disable", &name, &e.to_string());
+                    return Err(e).with_context(|| format!("Failed to disable '{}'", name));
+                }
+            }
         }
 
         Commands::Status { name, json } => {
@@ -151,18 +162,27 @@ fn run() -> Result<()> {
                 .canonicalize()
                 .with_context(|| format!("Invalid path: {}", path.display()))?;
 
-            manager
-                .add(&canonical_path, &name, scope)
-                .with_context(|| format!("Failed to add '{}'", name))?;
-
-            println!(
-                "{}",
-                formatter.format_success(&format!(
-                    "Added '{}' -> {}",
-                    name,
-                    canonical_path.display()
-                ))
-            );
+            match manager.add(&canonical_path, &name, scope) {
+                Ok(()) => {
+                    audit::log_success_with_details(
+                        "add",
+                        &name,
+                        &format!("executable={}", canonical_path.display()),
+                    );
+                    println!(
+                        "{}",
+                        formatter.format_success(&format!(
+                            "Added '{}' -> {}",
+                            name,
+                            canonical_path.display()
+                        ))
+                    );
+                }
+                Err(e) => {
+                    audit::log_failure("add", &name, &e.to_string());
+                    return Err(e).with_context(|| format!("Failed to add '{}'", name));
+                }
+            }
         }
 
         Commands::Remove { name, force } => {
@@ -178,19 +198,25 @@ fn run() -> Result<()> {
                 io::stdin().read_line(&mut input)?;
 
                 if !input.trim().eq_ignore_ascii_case("y") {
+                    audit::log_success_with_details("remove", &name, "cancelled_by_user");
                     println!("Cancelled.");
                     return Ok(());
                 }
             }
 
-            manager
-                .remove(&name)
-                .with_context(|| format!("Failed to remove '{}'", name))?;
-
-            println!(
-                "{}",
-                formatter.format_success(&format!("Removed '{}'", name))
-            );
+            match manager.remove(&name) {
+                Ok(()) => {
+                    audit::log_success("remove", &name);
+                    println!(
+                        "{}",
+                        formatter.format_success(&format!("Removed '{}'", name))
+                    );
+                }
+                Err(e) => {
+                    audit::log_failure("remove", &name, &e.to_string());
+                    return Err(e).with_context(|| format!("Failed to remove '{}'", name));
+                }
+            }
         }
 
         Commands::Find {

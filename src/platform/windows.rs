@@ -1483,6 +1483,51 @@ mod windows_impl {
 
             Ok(())
         }
+
+        /// Validate a name for use as a registry value name.
+        /// Prevents null bytes, backslashes, and other registry-unsafe characters.
+        fn validate_name(name: &str) -> Result<()> {
+            if name.is_empty() {
+                return Err(StartctlError::InvalidName {
+                    name: name.to_string(),
+                    reason: "Name cannot be empty".to_string(),
+                });
+            }
+
+            // Check for null bytes (would truncate the name)
+            if name.contains('\0') {
+                return Err(StartctlError::InvalidName {
+                    name: name.to_string(),
+                    reason: "Name cannot contain null bytes".to_string(),
+                });
+            }
+
+            // Check for backslashes (registry key separator)
+            if name.contains('\\') {
+                return Err(StartctlError::InvalidName {
+                    name: name.to_string(),
+                    reason: "Name cannot contain backslashes".to_string(),
+                });
+            }
+
+            // Check for control characters (ASCII 0-31)
+            if name.chars().any(|c| c.is_ascii_control()) {
+                return Err(StartctlError::InvalidName {
+                    name: name.to_string(),
+                    reason: "Name cannot contain control characters".to_string(),
+                });
+            }
+
+            // Reasonable length limit (registry value names can be long, but let's be sensible)
+            if name.len() > 255 {
+                return Err(StartctlError::InvalidName {
+                    name: name.to_string(),
+                    reason: "Name is too long (max 255 characters)".to_string(),
+                });
+            }
+
+            Ok(())
+        }
     }
 
     impl Default for WindowsManager {
@@ -1600,13 +1645,8 @@ mod windows_impl {
         }
 
         fn add(&self, executable: &Path, name: &str, scope: ItemScope) -> Result<()> {
-            // Validate name
-            if name.is_empty() {
-                return Err(StartctlError::InvalidName {
-                    name: name.to_string(),
-                    reason: "Name cannot be empty".to_string(),
-                });
-            }
+            // Validate name for security (prevent registry key injection)
+            Self::validate_name(name)?;
 
             // Check if item already exists
             if self.find_item(name).is_ok() {
@@ -1854,6 +1894,47 @@ mod tests {
             let manager = WindowsManager::new();
             // This should not panic, though results depend on system state
             let _ = manager.list(ItemScope::User);
+        }
+
+        // Security tests for name validation
+        #[test]
+        fn test_validate_name_valid() {
+            assert!(windows_impl::WindowsManager::validate_name("MyApp").is_ok());
+            assert!(windows_impl::WindowsManager::validate_name("My App").is_ok());
+            assert!(windows_impl::WindowsManager::validate_name("app-v2.0").is_ok());
+            assert!(windows_impl::WindowsManager::validate_name("com.example.app").is_ok());
+        }
+
+        #[test]
+        fn test_validate_name_empty() {
+            assert!(windows_impl::WindowsManager::validate_name("").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_null_bytes() {
+            assert!(windows_impl::WindowsManager::validate_name("name\0evil").is_err());
+            assert!(windows_impl::WindowsManager::validate_name("\0").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_backslash() {
+            assert!(windows_impl::WindowsManager::validate_name("foo\\bar").is_err());
+            assert!(windows_impl::WindowsManager::validate_name("..\\..\\evil").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_control_chars() {
+            assert!(windows_impl::WindowsManager::validate_name("name\ttab").is_err());
+            assert!(windows_impl::WindowsManager::validate_name("name\nnewline").is_err());
+            assert!(windows_impl::WindowsManager::validate_name("name\rcarriage").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_too_long() {
+            let long_name = "a".repeat(256);
+            assert!(windows_impl::WindowsManager::validate_name(&long_name).is_err());
+            let ok_name = "a".repeat(255);
+            assert!(windows_impl::WindowsManager::validate_name(&ok_name).is_ok());
         }
     }
 }

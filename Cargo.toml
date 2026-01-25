@@ -1,11 +1,12 @@
 [package]
 name = "startctl"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
-authors = ["startctl contributors"]
+authors = ["Forrester Terry <forrester@sweetpapatech.com>"]
 description = "A cross-platform CLI for managing auto-start programs"
 license = "Apache-2.0"
-repository = "https://github.com/example/startctl"
+repository = "https://github.com/Sweet-Papa-Technologies/startctl"
+homepage = "https://github.com/Sweet-Papa-Technologies/startctl"
 keywords = ["startup", "launchd", "autostart", "cli", "system"]
 categories = ["command-line-utilities", "os"]
 readme = "README.md"
