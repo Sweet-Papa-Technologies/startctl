@@ -1821,13 +1821,99 @@ mod windows_impl {
             ("\\".to_string(), path.to_string())
         }
     }
+
+    // ========================================================================
+    // Tests (inside windows_impl to access private functions)
+    // ========================================================================
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn test_parse_quoted_path() {
+            let (exe, args) = parse_windows_command_line("\"C:\\Program Files\\App.exe\" --silent");
+            assert_eq!(exe, Some("C:\\Program Files\\App.exe".to_string()));
+            assert_eq!(args, Some(vec!["--silent".to_string()]));
+        }
+
+        #[test]
+        fn test_parse_unquoted_path() {
+            let (exe, args) = parse_windows_command_line("C:\\App.exe /arg1 /arg2");
+            assert_eq!(exe, Some("C:\\App.exe".to_string()));
+            assert_eq!(args, Some(vec!["/arg1".to_string(), "/arg2".to_string()]));
+        }
+
+        #[test]
+        fn test_parse_path_only() {
+            let (exe, args) = parse_windows_command_line("\"C:\\My App\\app.exe\"");
+            assert_eq!(exe, Some("C:\\My App\\app.exe".to_string()));
+            assert_eq!(args, None);
+        }
+
+        #[test]
+        fn test_scope_matches() {
+            assert!(scope_matches(ItemScope::All, ItemScope::User));
+            assert!(scope_matches(ItemScope::All, ItemScope::System));
+            assert!(scope_matches(ItemScope::User, ItemScope::User));
+            assert!(!scope_matches(ItemScope::User, ItemScope::System));
+        }
+
+        #[test]
+        fn test_list_does_not_panic() {
+            let manager = WindowsManager::new();
+            // This should not panic, though results depend on system state
+            let _ = manager.list(ItemScope::User);
+        }
+
+        // Security tests for name validation
+        #[test]
+        fn test_validate_name_valid() {
+            assert!(WindowsManager::validate_name("MyApp").is_ok());
+            assert!(WindowsManager::validate_name("My App").is_ok());
+            assert!(WindowsManager::validate_name("app-v2.0").is_ok());
+            assert!(WindowsManager::validate_name("com.example.app").is_ok());
+        }
+
+        #[test]
+        fn test_validate_name_empty() {
+            assert!(WindowsManager::validate_name("").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_null_bytes() {
+            assert!(WindowsManager::validate_name("name\0evil").is_err());
+            assert!(WindowsManager::validate_name("\0").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_backslash() {
+            assert!(WindowsManager::validate_name("foo\\bar").is_err());
+            assert!(WindowsManager::validate_name("..\\..\\evil").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_control_chars() {
+            assert!(WindowsManager::validate_name("name\ttab").is_err());
+            assert!(WindowsManager::validate_name("name\nnewline").is_err());
+            assert!(WindowsManager::validate_name("name\rcarriage").is_err());
+        }
+
+        #[test]
+        fn test_validate_name_too_long() {
+            let long_name = "a".repeat(256);
+            assert!(WindowsManager::validate_name(&long_name).is_err());
+            let ok_name = "a".repeat(255);
+            assert!(WindowsManager::validate_name(&ok_name).is_ok());
+        }
+    }
 }
 
 #[cfg(windows)]
 pub use windows_impl::WindowsManager;
 
 // ============================================================================
-// Tests
+// Tests (cross-platform)
 // ============================================================================
 
 #[cfg(test)]
@@ -1850,91 +1936,6 @@ mod tests {
             // Expected
         } else {
             panic!("Expected UnsupportedPlatform error");
-        }
-    }
-
-    #[cfg(windows)]
-    mod windows_tests {
-        use super::*;
-
-        #[test]
-        fn test_parse_quoted_path() {
-            let (exe, args) =
-                windows_impl::parse_windows_command_line("\"C:\\Program Files\\App.exe\" --silent");
-            assert_eq!(exe, Some("C:\\Program Files\\App.exe".to_string()));
-            assert_eq!(args, Some(vec!["--silent".to_string()]));
-        }
-
-        #[test]
-        fn test_parse_unquoted_path() {
-            let (exe, args) =
-                windows_impl::parse_windows_command_line("C:\\App.exe /arg1 /arg2");
-            assert_eq!(exe, Some("C:\\App.exe".to_string()));
-            assert_eq!(args, Some(vec!["/arg1".to_string(), "/arg2".to_string()]));
-        }
-
-        #[test]
-        fn test_parse_path_only() {
-            let (exe, args) =
-                windows_impl::parse_windows_command_line("\"C:\\My App\\app.exe\"");
-            assert_eq!(exe, Some("C:\\My App\\app.exe".to_string()));
-            assert_eq!(args, None);
-        }
-
-        #[test]
-        fn test_scope_matches() {
-            assert!(windows_impl::scope_matches(ItemScope::All, ItemScope::User));
-            assert!(windows_impl::scope_matches(ItemScope::All, ItemScope::System));
-            assert!(windows_impl::scope_matches(ItemScope::User, ItemScope::User));
-            assert!(!windows_impl::scope_matches(ItemScope::User, ItemScope::System));
-        }
-
-        #[test]
-        fn test_list_does_not_panic() {
-            let manager = WindowsManager::new();
-            // This should not panic, though results depend on system state
-            let _ = manager.list(ItemScope::User);
-        }
-
-        // Security tests for name validation
-        #[test]
-        fn test_validate_name_valid() {
-            assert!(windows_impl::WindowsManager::validate_name("MyApp").is_ok());
-            assert!(windows_impl::WindowsManager::validate_name("My App").is_ok());
-            assert!(windows_impl::WindowsManager::validate_name("app-v2.0").is_ok());
-            assert!(windows_impl::WindowsManager::validate_name("com.example.app").is_ok());
-        }
-
-        #[test]
-        fn test_validate_name_empty() {
-            assert!(windows_impl::WindowsManager::validate_name("").is_err());
-        }
-
-        #[test]
-        fn test_validate_name_null_bytes() {
-            assert!(windows_impl::WindowsManager::validate_name("name\0evil").is_err());
-            assert!(windows_impl::WindowsManager::validate_name("\0").is_err());
-        }
-
-        #[test]
-        fn test_validate_name_backslash() {
-            assert!(windows_impl::WindowsManager::validate_name("foo\\bar").is_err());
-            assert!(windows_impl::WindowsManager::validate_name("..\\..\\evil").is_err());
-        }
-
-        #[test]
-        fn test_validate_name_control_chars() {
-            assert!(windows_impl::WindowsManager::validate_name("name\ttab").is_err());
-            assert!(windows_impl::WindowsManager::validate_name("name\nnewline").is_err());
-            assert!(windows_impl::WindowsManager::validate_name("name\rcarriage").is_err());
-        }
-
-        #[test]
-        fn test_validate_name_too_long() {
-            let long_name = "a".repeat(256);
-            assert!(windows_impl::WindowsManager::validate_name(&long_name).is_err());
-            let ok_name = "a".repeat(255);
-            assert!(windows_impl::WindowsManager::validate_name(&ok_name).is_ok());
         }
     }
 }

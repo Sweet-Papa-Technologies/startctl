@@ -12,7 +12,8 @@
       "WebFetch(domain:microsoft.github.io)",
       "Bash(wc:*)",
       "Bash(cargo check:*)",
-      "Bash(cargo --version:*)"
+      "Bash(cargo --version:*)",
+      "Bash(cargo clippy:*)"
     ]
   }
 }

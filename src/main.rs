@@ -240,17 +240,15 @@ fn run() -> Result<()> {
             if json {
                 let output = OutputFormatter::format_json(&items)?;
                 println!("{}", output);
+            } else if items.is_empty() {
+                println!("No items found matching '{}'", pattern);
             } else {
-                if items.is_empty() {
-                    println!("No items found matching '{}'", pattern);
-                } else {
-                    println!(
-                        "Found {} item(s) matching '{}':\n",
-                        items.len(),
-                        pattern
-                    );
-                    println!("{}", formatter.format_table(&items));
-                }
+                println!(
+                    "Found {} item(s) matching '{}':\n",
+                    items.len(),
+                    pattern
+                );
+                println!("{}", formatter.format_table(&items));
             }
         }
     }
