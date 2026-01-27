@@ -13,7 +13,9 @@
       "Bash(wc:*)",
       "Bash(cargo check:*)",
       "Bash(cargo --version:*)",
-      "Bash(cargo clippy:*)"
+      "Bash(cargo clippy:*)",
+      "Bash(find:*)",
+      "Bash(git -C /Users/fterry/code/startctl log --oneline -20)"
     ]
   }
 }
