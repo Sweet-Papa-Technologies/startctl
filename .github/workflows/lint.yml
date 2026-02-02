@@ -16,7 +16,7 @@ jobs:
     # This workflow is informational - failures don't block merges
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
