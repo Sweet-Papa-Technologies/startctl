@@ -141,7 +141,7 @@ jobs:
           file target/universal-apple-darwin/release/startctl
 
       - name: Upload universal binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: startctl-macos-universal
           path: target/universal-apple-darwin/release/startctl
@@ -162,7 +162,7 @@ jobs:
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: startctl-windows-x86_64.exe
           path: target/x86_64-pc-windows-msvc/release/startctl.exe
