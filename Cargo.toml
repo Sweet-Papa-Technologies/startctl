@@ -37,7 +37,7 @@ libc = "0.2"
 
 # Windows-specific dependencies
 [target.'cfg(windows)'.dependencies]
-winreg = "0.55"
+winreg = "0.56"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_System_Registry",
