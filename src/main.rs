@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use startctl::audit;
 use startctl::cli::{Cli, ColorChoice, Commands};
 use startctl::error::StartctlError;
-use startctl::manager::create_manager;
+use startctl::manager::create_manager_for;
 use startctl::output::{OutputFormatter, StatusOutput};
 use startctl::types::ItemScope;
 
@@ -19,12 +19,15 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            // Print error to stderr
+            // Print error to stderr, with its causes ({:#}): "Failed to disable
+            // 'x': Startup item not found: x". The outer context alone hid
+            // why, so callers could not tell "not found" from a failure worth
+            // retrying.
             let use_color = ColorChoice::Auto.should_use_color();
             if use_color {
-                eprintln!("{} {}", style("Error:").red().bold(), e);
+                eprintln!("{} {:#}", style("Error:").red().bold(), e);
             } else {
-                eprintln!("Error: {}", e);
+                eprintln!("Error: {:#}", e);
             }
 
             // Print cause chain for debugging
@@ -63,8 +66,9 @@ fn run() -> Result<()> {
     let use_color = cli.color.should_use_color();
     let formatter = OutputFormatter::new(use_color);
 
-    // Create the platform-specific manager
-    let manager = create_manager();
+    // Create the platform-specific manager, acting for --user-sid if given
+    let target = cli.user_target().map_err(anyhow::Error::msg)?;
+    let manager = create_manager_for(target)?;
 
     // Warn on unsupported platforms
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]

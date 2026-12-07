@@ -28,8 +28,10 @@ pub mod manager;
 pub mod output;
 pub mod platform;
 pub mod types;
+pub mod user_target;
 
 // Re-export commonly used types
 pub use error::{Result, StartctlError};
 pub use manager::{create_manager, StartupManager};
 pub use types::{ItemScope, ItemStatus, ItemType, StartupItem};
+pub use user_target::UserTarget;

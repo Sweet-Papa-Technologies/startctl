@@ -116,6 +116,10 @@ impl StartupManager for WindowsManager {
 mod windows_impl {
     use super::*;
     use crate::types::{ItemDetails, RegistryDetails, ServiceDetails};
+    use crate::user_target::{
+        expand_env_vars, profile_list_key, user_hive_path, user_startup_folder, validate_user_sid,
+        UserTarget,
+    };
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::fs;
@@ -146,7 +150,7 @@ mod windows_impl {
 
     /// Registry location info for scanning
     struct RegistryLocation {
-        hive: winreg::HKEY,
+        /// "HKCU" or "HKLM"; see `WindowsManager::hive` for what "HKCU" means
         hive_name: &'static str,
         key_path: &'static str,
         scope: ItemScope,
@@ -155,20 +159,82 @@ mod windows_impl {
         is_wow64: bool,
     }
 
+    /// The user startctl acts for (`--user-sid`), resolved
+    struct TargetUser {
+        sid: String,
+        profile_dir: PathBuf,
+    }
+
     /// Windows startup manager
     pub struct WindowsManager {
         /// Whether running with administrator privileges
         is_elevated: bool,
         /// Cache of items for quick lookup
         item_cache: RefCell<HashMap<String, StartupItem>>,
+        /// User whose items "HKCU" and the user Startup folder mean; None for
+        /// the calling user's own HKCU and %APPDATA%
+        target: Option<TargetUser>,
     }
 
     impl WindowsManager {
-        /// Create a new Windows startup manager
+        /// Create a new Windows startup manager for the calling user
         pub fn new() -> Self {
             Self {
                 is_elevated: is_elevated(),
                 item_cache: RefCell::new(HashMap::new()),
+                target: None,
+            }
+        }
+
+        /// Create a manager that acts for another user (`--user-sid`).
+        ///
+        /// Run as SYSTEM, HKCU and %APPDATA% are SYSTEM's own, so a service
+        /// acting for a signed-in user names that user by SID. Their hive must
+        /// be loaded (they are signed in); it is never loaded here.
+        pub fn for_user(target: UserTarget) -> Result<Self> {
+            validate_user_sid(&target.sid)?;
+
+            if RegKey::predef(HKEY_USERS).open_subkey(&target.sid).is_err() {
+                return Err(StartctlError::ConfigError {
+                    message: format!(
+                        "the registry of user {} is not loaded (is the user signed in?)",
+                        target.sid
+                    ),
+                });
+            }
+
+            let profile_dir = match target.profile_dir {
+                Some(dir) => dir,
+                None => profile_dir_for_sid(&target.sid)?,
+            };
+
+            Ok(Self {
+                is_elevated: is_elevated(),
+                item_cache: RefCell::new(HashMap::new()),
+                target: Some(TargetUser {
+                    sid: target.sid,
+                    profile_dir,
+                }),
+            })
+        }
+
+        /// Root key for a hive name used in item details ("HKCU" or "HKLM").
+        ///
+        /// With a target user, "HKCU" is HKEY_USERS (see `subkey`).
+        fn hive(&self, hive_name: &str) -> RegKey {
+            match (hive_name, &self.target) {
+                ("HKCU", Some(_)) => RegKey::predef(HKEY_USERS),
+                ("HKCU", None) => RegKey::predef(HKEY_CURRENT_USER),
+                _ => RegKey::predef(HKEY_LOCAL_MACHINE),
+            }
+        }
+
+        /// Path below `hive(hive_name)` of `key_path`: `<SID>\<key_path>` for
+        /// the target user's "HKCU", otherwise `key_path` itself.
+        fn subkey(&self, hive_name: &str, key_path: &str) -> String {
+            match (hive_name, &self.target) {
+                ("HKCU", Some(t)) => user_hive_path(&t.sid, key_path),
+                _ => key_path.to_string(),
             }
         }
 
@@ -177,7 +243,6 @@ mod windows_impl {
             vec![
                 // User Run keys (HKCU) - no elevation needed
                 RegistryLocation {
-                    hive: HKEY_CURRENT_USER,
                     hive_name: "HKCU",
                     key_path: RUN_KEY,
                     scope: ItemScope::User,
@@ -186,7 +251,6 @@ mod windows_impl {
                     is_wow64: false,
                 },
                 RegistryLocation {
-                    hive: HKEY_CURRENT_USER,
                     hive_name: "HKCU",
                     key_path: RUN_ONCE_KEY,
                     scope: ItemScope::User,
@@ -196,7 +260,6 @@ mod windows_impl {
                 },
                 // User 32-bit Run keys (WOW6432Node)
                 RegistryLocation {
-                    hive: HKEY_CURRENT_USER,
                     hive_name: "HKCU",
                     key_path: WOW6432_RUN_KEY,
                     scope: ItemScope::User,
@@ -205,7 +268,6 @@ mod windows_impl {
                     is_wow64: true,
                 },
                 RegistryLocation {
-                    hive: HKEY_CURRENT_USER,
                     hive_name: "HKCU",
                     key_path: WOW6432_RUN_ONCE_KEY,
                     scope: ItemScope::User,
@@ -215,7 +277,6 @@ mod windows_impl {
                 },
                 // System Run keys (HKLM) - need elevation to modify
                 RegistryLocation {
-                    hive: HKEY_LOCAL_MACHINE,
                     hive_name: "HKLM",
                     key_path: RUN_KEY,
                     scope: ItemScope::System,
@@ -224,7 +285,6 @@ mod windows_impl {
                     is_wow64: false,
                 },
                 RegistryLocation {
-                    hive: HKEY_LOCAL_MACHINE,
                     hive_name: "HKLM",
                     key_path: RUN_ONCE_KEY,
                     scope: ItemScope::System,
@@ -234,7 +294,6 @@ mod windows_impl {
                 },
                 // System 32-bit Run keys (WOW6432Node)
                 RegistryLocation {
-                    hive: HKEY_LOCAL_MACHINE,
                     hive_name: "HKLM",
                     key_path: WOW6432_RUN_KEY,
                     scope: ItemScope::System,
@@ -243,7 +302,6 @@ mod windows_impl {
                     is_wow64: true,
                 },
                 RegistryLocation {
-                    hive: HKEY_LOCAL_MACHINE,
                     hive_name: "HKLM",
                     key_path: WOW6432_RUN_ONCE_KEY,
                     scope: ItemScope::System,
@@ -258,14 +316,20 @@ mod windows_impl {
         fn get_startup_folder_locations(&self) -> Vec<StartupFolderLocation> {
             let mut locations = Vec::new();
 
-            // User startup folder: %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup
-            if let Some(appdata) = std::env::var_os("APPDATA") {
-                let user_startup = PathBuf::from(appdata)
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs")
-                    .join("Startup");
+            // User startup folder: %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup,
+            // or the target user's (SYSTEM's %APPDATA% is not theirs)
+            let user_startup = match &self.target {
+                Some(t) => Some(user_startup_folder(&t.profile_dir)),
+                None => std::env::var_os("APPDATA").map(|appdata| {
+                    PathBuf::from(appdata)
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Start Menu")
+                        .join("Programs")
+                        .join("Startup")
+                }),
+            };
+            if let Some(user_startup) = user_startup {
                 locations.push(StartupFolderLocation {
                     path: user_startup,
                     scope: ItemScope::User,
@@ -340,8 +404,8 @@ mod windows_impl {
                 location.key_path.to_string()
             };
 
-            let hkey = RegKey::predef(location.hive);
-            let run_key = match hkey.open_subkey(&key_path) {
+            let hkey = self.hive(location.hive_name);
+            let run_key = match hkey.open_subkey(self.subkey(location.hive_name, &key_path)) {
                 Ok(k) => k,
                 Err(_) => return items, // Key doesn't exist, which is fine
             };
@@ -1029,14 +1093,14 @@ mod windows_impl {
                 ));
             }
 
-            let hkey = if details.hive == "HKCU" {
-                RegKey::predef(HKEY_CURRENT_USER)
-            } else {
-                RegKey::predef(HKEY_LOCAL_MACHINE)
-            };
+            let hkey = self.hive(&details.hive);
+            let run_path = self.subkey(&details.hive, &details.key_path);
 
             // Move from disabled key back to enabled key
-            let disabled_path = format!("{}{}", details.key_path, DISABLED_SUFFIX);
+            let disabled_path = self.subkey(
+                &details.hive,
+                &format!("{}{}", details.key_path, DISABLED_SUFFIX),
+            );
 
             // Read from disabled key
             let disabled_key = hkey.open_subkey(&disabled_path).map_err(|e| {
@@ -1049,7 +1113,7 @@ mod windows_impl {
 
             // Write to enabled key
             let enabled_key = hkey
-                .open_subkey_with_flags(&details.key_path, KEY_SET_VALUE)
+                .open_subkey_with_flags(&run_path, KEY_SET_VALUE)
                 .map_err(|e| StartctlError::Other(format!("Failed to open run key: {}", e)))?;
 
             enabled_key
@@ -1087,14 +1151,14 @@ mod windows_impl {
                 ));
             }
 
-            let hkey = if details.hive == "HKCU" {
-                RegKey::predef(HKEY_CURRENT_USER)
-            } else {
-                RegKey::predef(HKEY_LOCAL_MACHINE)
-            };
+            let hkey = self.hive(&details.hive);
+            let run_path = self.subkey(&details.hive, &details.key_path);
 
             // Move to disabled key (create if needed)
-            let disabled_path = format!("{}{}", details.key_path, DISABLED_SUFFIX);
+            let disabled_path = self.subkey(
+                &details.hive,
+                &format!("{}{}", details.key_path, DISABLED_SUFFIX),
+            );
 
             // Create disabled key if it doesn't exist
             let (disabled_key, _) = hkey
@@ -1108,7 +1172,7 @@ mod windows_impl {
 
             // Delete from enabled key
             let enabled_key = hkey
-                .open_subkey_with_flags(&details.key_path, KEY_SET_VALUE)
+                .open_subkey_with_flags(&run_path, KEY_SET_VALUE)
                 .map_err(|e| StartctlError::Other(format!("Failed to open run key: {}", e)))?;
 
             enabled_key
@@ -1374,10 +1438,11 @@ mod windows_impl {
             }
 
             // Determine which hive to use
-            let (hkey, requires_elevation) = match scope {
-                ItemScope::User => (RegKey::predef(HKEY_CURRENT_USER), false),
-                ItemScope::System | ItemScope::All => (RegKey::predef(HKEY_LOCAL_MACHINE), true),
+            let (hive_name, requires_elevation) = match scope {
+                ItemScope::User => ("HKCU", false),
+                ItemScope::System | ItemScope::All => ("HKLM", true),
             };
+            let hkey = self.hive(hive_name);
 
             if requires_elevation && !self.is_elevated {
                 return Err(StartctlError::permission_denied(
@@ -1388,7 +1453,7 @@ mod windows_impl {
 
             // Open the Run key
             let run_key = hkey
-                .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+                .open_subkey_with_flags(self.subkey(hive_name, RUN_KEY), KEY_SET_VALUE)
                 .map_err(|e| StartctlError::Other(format!("Failed to open Run key: {}", e)))?;
 
             // Format the value - quote path if it contains spaces
@@ -1443,11 +1508,7 @@ mod windows_impl {
                 ));
             }
 
-            let hkey = if details.hive == "HKCU" {
-                RegKey::predef(HKEY_CURRENT_USER)
-            } else {
-                RegKey::predef(HKEY_LOCAL_MACHINE)
-            };
+            let hkey = self.hive(&details.hive);
 
             // Determine which key to delete from
             let key_path = if item.status == ItemStatus::Disabled {
@@ -1455,6 +1516,7 @@ mod windows_impl {
             } else {
                 details.key_path.clone()
             };
+            let key_path = self.subkey(&details.hive, &key_path);
 
             let run_key = hkey
                 .open_subkey_with_flags(&key_path, KEY_SET_VALUE)
@@ -1688,6 +1750,27 @@ mod windows_impl {
     // Helper functions
     // ========================================================================
 
+    /// The profile folder of `sid`, from HKLM\...\ProfileList\<SID>\ProfileImagePath
+    fn profile_dir_for_sid(sid: &str) -> Result<PathBuf> {
+        let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+            .open_subkey(profile_list_key(sid))
+            .map_err(|e| StartctlError::ConfigError {
+                message: format!("no profile is recorded for user {}: {}", sid, e),
+            })?;
+        let raw: String =
+            key.get_value("ProfileImagePath")
+                .map_err(|e| StartctlError::ConfigError {
+                    message: format!("no profile folder is recorded for user {}: {}", sid, e),
+                })?;
+        let dir = PathBuf::from(expand_env_vars(&raw, |name| std::env::var(name).ok()));
+        if !dir.is_absolute() {
+            return Err(StartctlError::ConfigError {
+                message: format!("the profile folder of user {} is not absolute: {}", sid, raw),
+            });
+        }
+        Ok(dir)
+    }
+
     /// Check if the current process is running with elevated privileges
     fn is_elevated() -> bool {
         use windows::Win32::Foundation::HANDLE;
@@ -1867,6 +1950,61 @@ mod windows_impl {
             assert!(scope_matches(ItemScope::All, ItemScope::System));
             assert!(scope_matches(ItemScope::User, ItemScope::User));
             assert!(!scope_matches(ItemScope::User, ItemScope::System));
+        }
+
+        fn manager_for(sid: &str, profile: &str) -> WindowsManager {
+            WindowsManager {
+                is_elevated: false,
+                item_cache: RefCell::new(HashMap::new()),
+                target: Some(TargetUser {
+                    sid: sid.to_string(),
+                    profile_dir: PathBuf::from(profile),
+                }),
+            }
+        }
+
+        #[test]
+        fn test_target_user_registry_paths() {
+            let sid = "S-1-5-21-1-2-3-1001";
+            let m = manager_for(sid, r"C:\Users\fofotester");
+            assert_eq!(m.subkey("HKCU", RUN_KEY), format!("{}\\{}", sid, RUN_KEY));
+            assert_eq!(
+                m.subkey("HKCU", &format!("{}{}", RUN_ONCE_KEY, DISABLED_SUFFIX)),
+                format!("{}\\{}{}", sid, RUN_ONCE_KEY, DISABLED_SUFFIX)
+            );
+            // Machine keys are not affected by the target user
+            assert_eq!(m.subkey("HKLM", RUN_KEY), RUN_KEY);
+
+            // Without a target, HKCU stays the caller's own
+            let own = WindowsManager::new();
+            assert_eq!(own.subkey("HKCU", RUN_KEY), RUN_KEY);
+        }
+
+        #[test]
+        fn test_target_user_startup_folder() {
+            let m = manager_for("S-1-5-21-1-2-3-1001", r"C:\Users\fofotester");
+            let user = m
+                .get_startup_folder_locations()
+                .into_iter()
+                .find(|l| l.scope == ItemScope::User)
+                .expect("user startup folder");
+            assert_eq!(
+                user.path,
+                PathBuf::from(
+                    r"C:\Users\fofotester\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+                )
+            );
+        }
+
+        #[test]
+        fn test_for_user_rejects_non_user_sids() {
+            for sid in ["S-1-5-18", "S-1-5-21-1-2-3-1001_Classes", ""] {
+                assert!(WindowsManager::for_user(UserTarget {
+                    sid: sid.to_string(),
+                    profile_dir: None,
+                })
+                .is_err());
+            }
         }
 
         #[test]

@@ -53,6 +53,32 @@ pub trait StartupManager {
     fn platform_name(&self) -> &'static str;
 }
 
+/// Create the startup manager, acting for `target` when one is given.
+///
+/// A target user (`--user-sid`) is supported on Windows only; elsewhere it is
+/// an error rather than silently ignored.
+pub fn create_manager_for(
+    target: Option<crate::user_target::UserTarget>,
+) -> Result<Box<dyn StartupManager>> {
+    let Some(target) = target else {
+        return Ok(create_manager());
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(
+            crate::platform::windows::WindowsManager::for_user(target)?,
+        ))
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err(crate::error::StartctlError::UnsupportedPlatform {
+            operation: format!("--user-sid {} (Windows only)", target.sid),
+        })
+    }
+}
+
 /// Create the appropriate startup manager for the current platform
 pub fn create_manager() -> Box<dyn StartupManager> {
     #[cfg(target_os = "macos")]
@@ -86,5 +112,23 @@ mod tests {
         assert_eq!(manager.platform_name(), "Windows");
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         assert_eq!(manager.platform_name(), "Unsupported");
+    }
+
+    #[test]
+    fn test_create_manager_for_no_target() {
+        assert!(create_manager_for(None).is_ok());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn test_user_target_is_windows_only() {
+        let target = crate::user_target::UserTarget {
+            sid: "S-1-5-21-1-2-3-1001".to_string(),
+            profile_dir: None,
+        };
+        assert!(matches!(
+            create_manager_for(Some(target)),
+            Err(crate::error::StartctlError::UnsupportedPlatform { .. })
+        ));
     }
 }

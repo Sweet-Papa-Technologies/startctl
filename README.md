@@ -129,6 +129,12 @@ startctl find chrome --json
 
 **Enable/Disable mechanism**: For registry items, uses an Autoruns-compatible backup key pattern. For startup folder items, renames files with `.disabled` extension.
 
+**Acting for a signed-in user**: Run as SYSTEM (for example from a service), `HKCU` and `%APPDATA%` are SYSTEM's own. Pass `--user-sid <SID>` (a `S-1-5-21-...` user SID) to use `HKEY_USERS\<SID>` and that user's Startup folder instead; the profile folder comes from the `ProfileList` key, or from `--user-profile <DIR>`. The user must be signed in (their registry hive loaded).
+
+```bash
+startctl --user-sid S-1-5-21-1111111111-2222222222-3333333333-1001 list --json
+```
+
 ## Output Formats
 
 ### Table (default)

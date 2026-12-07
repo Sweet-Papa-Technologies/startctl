@@ -3,6 +3,7 @@
 //! This module defines the CLI structure using clap derive macros.
 
 use crate::types::ItemScope;
+use crate::user_target::{parse_user_sid, UserTarget};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -27,8 +28,33 @@ pub struct Cli {
     #[arg(global = true, long, value_enum, default_value = "auto")]
     pub color: ColorChoice,
 
+    /// Windows only: act for the user with this SID (S-1-5-21-...). User items
+    /// are read from HKEY_USERS\<SID> and that user's Startup folder instead of
+    /// the caller's own HKCU and %APPDATA%. For a service running as SYSTEM.
+    #[arg(global = true, long, value_name = "SID", value_parser = parse_user_sid)]
+    pub user_sid: Option<String>,
+
+    /// Windows only, with --user-sid: the user's profile folder. Default: the
+    /// ProfileImagePath recorded for the SID under HKLM\...\ProfileList.
+    #[arg(global = true, long, value_name = "DIR")]
+    pub user_profile: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
+}
+
+impl Cli {
+    /// The user to act for, from --user-sid / --user-profile.
+    pub fn user_target(&self) -> Result<Option<UserTarget>, String> {
+        match (&self.user_sid, &self.user_profile) {
+            (Some(sid), profile) => Ok(Some(UserTarget {
+                sid: sid.clone(),
+                profile_dir: profile.clone(),
+            })),
+            (None, Some(_)) => Err("--user-profile requires --user-sid".to_string()),
+            (None, None) => Ok(None),
+        }
+    }
 }
 
 /// Color output choice
@@ -313,6 +339,57 @@ mod tests {
 
         let cli = Cli::parse_from(["startctl", "list"]);
         assert_eq!(cli.command.get_scope(), ItemScope::All);
+    }
+
+    #[test]
+    fn test_user_sid_before_or_after_the_subcommand() {
+        let sid = "S-1-5-21-3623811015-3361044348-30300820-1013";
+        for argv in [
+            vec!["startctl", "--user-sid", sid, "list", "--json"],
+            vec!["startctl", "disable", "FoFoTestDummy", "--user-sid", sid],
+        ] {
+            let cli = Cli::try_parse_from(argv).expect("parses");
+            assert_eq!(
+                cli.user_target(),
+                Ok(Some(UserTarget {
+                    sid: sid.to_string(),
+                    profile_dir: None
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn test_user_sid_is_validated() {
+        for bad in ["S-1-5-18", "S-1-5-21-1-2-3-4_Classes", "x"] {
+            assert!(
+                Cli::try_parse_from(["startctl", "--user-sid", bad, "list"]).is_err(),
+                "accepted {}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_user_profile() {
+        let cli = Cli::parse_from([
+            "startctl",
+            "--user-sid",
+            "S-1-5-21-1-2-3-1001",
+            "--user-profile",
+            r"D:\Profiles\alice",
+            "list",
+        ]);
+        assert_eq!(
+            cli.user_target().unwrap().unwrap().profile_dir,
+            Some(PathBuf::from(r"D:\Profiles\alice"))
+        );
+
+        let cli = Cli::parse_from(["startctl", "--user-profile", r"D:\x", "list"]);
+        assert!(cli.user_target().is_err());
+
+        let cli = Cli::parse_from(["startctl", "list"]);
+        assert_eq!(cli.user_target(), Ok(None));
     }
 
     #[test]
